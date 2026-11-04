@@ -35,7 +35,18 @@ The analytic problem is to rank donors by their chance of a rare event. The setu
 - **Success measure.** Recall at a list of 1,000, the share of next-year converters who appear in a model's top 1,000. Precision and lift at 1,000 are reported alongside it. The test cohorts are FY2022 to FY2024, which hold 134 converters, 59 of them donors who had never been major before.
 - **Benchmark.** Ranking donors by their FY t giving alone already puts 75.4% of test-cohort converters in the top 1,000, and 59.6% of never-major converters. A model is only useful if it beats that ranking and also clears a simple rule that lists former major donors and anyone who gave $500 or more.
 
-Two features of the data make this harder than an ordinary classification problem. Officer contact changes whether a donor converts, so the contact flags can be used in training but have to be switched off when donors are scored. The FY2026 influx changed the conversion rate, so the FY2025 cohort, whose outcomes fall in FY2026, is kept out of model selection.
+Two features of the data make this harder than an ordinary classification problem. In this data, officer contact changes whether a donor converts, so the contact flags can be used in training but have to be switched off when donors are scored. The FY2026 influx changed the conversion rate, so the FY2025 cohort, whose outcomes fall in FY2026, is kept out of model selection.
+
+### About the Data
+
+The data are a synthetic release built to follow the structure of PBS Utah's donor systems, and most of its tables were generated from PBS Utah's records. Results from this data validate methods, not findings about PBS Utah's donors. Every result in this notebook should be read as evidence that a method works, and every recommendation as a test PBS Utah should run on its own records. The release notes list several known differences from PBS Utah's records that matter here:
+
+- **The cultivation and officer portfolio tables were invented** as a proof of concept for records PBS Utah could begin keeping. Simulated contact was written into the outcome, shifting conversion toward donors selected for cultivation from FY2023 on, so the contact effect, the officer-selection benchmark, and any result that leans on these tables are illustrative only. The Best Model Performance section reports the model with and without the contact flags, for donors not selected, and on cohorts before the program.
+- **Age has no planted relationship** with conversion, so the age term in the model says nothing about how age relates to giving at PBS Utah.
+- **Second one-time gifts within a year** occur at about twice PBS Utah's rate, which affects how the largest gift in a year relates to the year's total.
+- **The move from the legacy system to Unite** happens at FY2021 here, but in May 2020 in PBS Utah's records, so the era rules in the Data Preparation section would need to be reset on the real data.
+
+I added this framing and the related checks after the release notes were updated. The model selection itself was finished before then and is unchanged.
 
 ### Purpose of This Notebook
 
@@ -49,7 +60,7 @@ The notebook works through the following:
 4. Chooses the best model with a rule that guards against picking a model that only did well by chance (Model Comparison and Selection).
 5. Reports the chosen model's in-sample and out-of-sample performance, calibration, run time, and main drivers, and checks it once on the FY2025 cohort (Best Model Performance).
 6. Extends the shortlist to the 3 and 5 year outcomes and to the giving tier (Longer Windows and Giving Tier).
-7. Asks whether the results are good enough to help PBS Utah close the gap (Business Validation and Results).
+7. Asks whether the results are good enough to help PBS Utah close the gap, and adds a ranking of current major donors at risk of dropping below $1,200, which PBS Utah's major gift officers asked for (Business Validation and Results).
 
 ### Decisions Carried Over From the Group EDA
 
@@ -864,7 +875,7 @@ The cohort table shows how much recall moves from year to year with only `{pytho
 
 ### Officer Selection Without Contact
 
-Officers chose about 1,000 donors a year, but contact raised conversion among the three quarters who were contacted, so their outcomes would flatter officer selection and any ranking that places them near the top. Following the group EDA, the no-contact pool drops the contacted donors and counts each held-out donor as many times as needed to stand in for everyone officers selected that year (selected divided by held out), which rebuilds the eligible pool as it would have looked without contact.
+Officers chose about 1,000 donors a year, but contact raised conversion among the three quarters who were contacted, so their outcomes would flatter officer selection and any ranking that places them near the top. Following the group EDA, the no-contact pool drops the contacted donors and counts each held-out donor as many times as needed to stand in for everyone officers selected that year (selected divided by held out), which rebuilds the eligible pool as it would have looked without contact. The cultivation tables are invented for this release (see About the Data), so this comparison shows how such a benchmark would work rather than how PBS Utah's officers actually choose.
 
 ```{python}
 #| label: baselines-no-contact
@@ -894,7 +905,7 @@ show(nc_table, pct_cols=["recall", "recall_low", "recall_high", "precision"],
      caption="Baselines on the no-contact pool, including officer selection, FY2022 to FY2024")
 ```
 
-On the no-contact pool officer selection holds `{python} pct(nc["officer selection"]["recall"])` of converters (`{python} pct(nc["officer selection"]["recall_low"])` to `{python} pct(nc["officer selection"]["recall_high"])`), close to the prior-year ranking's `{python} pct(nc["prior-year giving"]["recall"])`. Among never-major donors officers hold `{python} pct(ncn["officer selection"]["recall"])` against `{python} pct(ncn["prior-year giving"]["recall"])` for the ranking, with very wide intervals because they rest on `{python} n(no_contact["held_out"].sum())` held-out donor-years. Every model is scored on this pool as well, so it can be compared with current practice and not only with the simple rules.
+On the no-contact pool officer selection holds `{python} pct(nc["officer selection"]["recall"])` of converters (`{python} pct(nc["officer selection"]["recall_low"])` to `{python} pct(nc["officer selection"]["recall_high"])`), close to the prior-year ranking's `{python} pct(nc["prior-year giving"]["recall"])`. Among never-major donors officers hold `{python} pct(ncn["officer selection"]["recall"])` against `{python} pct(ncn["prior-year giving"]["recall"])` for the ranking, with very wide intervals because they rest on `{python} n(no_contact["held_out"].sum())` held-out donor-years. Every model is scored on this pool as well, as an illustration of how a model would be compared with officers' choices once real contact records exist.
 
 ### Bars the Model Has to Clear
 
@@ -1182,11 +1193,17 @@ CACHE_DIR = Path("model_cache")
 CACHE_VERSION = 1   # raise to refit everything after a change to the validation code
 RERUN = False       # True refits every model instead of reading the cache
 
+def key_value(v):
+    # a data frame is keyed on a hash of its contents, since its printed form depends on display settings
+    if isinstance(v, pl.DataFrame):
+        return "frame " + hashlib.sha1(v.hash_rows().to_numpy().tobytes()).hexdigest()
+    return str(v)
+
 def cached_nested(spec, grid, **kw):
     """nested_rolling, saved to disk under a key built from everything that defines the run."""
     key_parts = [CACHE_VERSION, spec["name"], repr(spec["model"]), spec["scaled"], spec.get("splines"),
                  spec.get("subsample"), spec["features"], spec["train_start"], [str(g) for g in grid],
-                 sorted((k, str(v)) for k, v in kw.items())]
+                 sorted((k, key_value(v)) for k, v in kw.items())]
     if spec.get("drop_empty"):
         key_parts.append(("drop_empty", True))   # appended only when set, so other keys are unchanged
     key = hashlib.sha1(json.dumps(key_parts, default=str).encode()).hexdigest()[:16]
@@ -2181,7 +2198,7 @@ show(run_times.with_columns(pl.col("tuning_minutes", "final_fit_seconds", "scori
 
 Under the rules, the **L1 logistic regression** is the final model. No challenger beats it measurably. The L2 version differs by `{python} f'{sel["logistic regression (L2)"]["all_gain"]:.1f}'` points of recall for all eligible donors, the boosting machine and XGBoost by `{python} f'{sel["explainable boosting machine"]["all_gain"]:.1f}'` and `{python} f'{sel["XGBoost"]["all_gain"]:.1f}'`, and the ensembles by `{python} f'{sel["ensemble: all four"]["all_gain"]:+.1f}'` (95% interval `{python} f'{sel["ensemble: all four"]["all_low"]:.1f}'` to `{python} f'{sel["ensemble: all four"]["all_high"]:.1f}'` for the four-model ensemble). The ensembles have the highest recall, at `{python} pct(ct_["ensemble: all four"]["recall_all"])`, but on the test cohorts that edge amounts to about `{python} n(round((ct_["ensemble: all four"]["recall_all"] - ct_["logistic regression (L1)"]["recall_all"]) * by_cohort["converters"].sum()))` converter over three years, far inside the noise.
 
-The selected model holds `{python} pct(ct_["logistic regression (L1)"]["recall_all"])` of next-year converters in its top 1,000, `{python} f'{ct_["logistic regression (L1)"]["gain_vs_prior_year"]:.1f}'` points above the prior-year ranking (95% interval `{python} f'{ct_["logistic regression (L1)"]["gain_low"]:.1f}'` to `{python} f'{ct_["logistic regression (L1)"]["gain_high"]:.1f}'`), and it also clears the former major or $500 rule. For never-major donors every candidate, including the selected one, holds `{python} pct(ct_["logistic regression (L1)"]["recall_never_major"])`, which suggests they all find the same never-major converters and miss the same ones. That is `{python} pp(cd_[("never major", SELECTED, "prior-year giving")]["difference"], 1)` points above the prior-year ranking, but the interval (`{python} pp(cd_[("never major", SELECTED, "prior-year giving")]["low"], 1)` to `{python} pp(cd_[("never major", SELECTED, "prior-year giving")]["high"], 1)`) includes zero, so the model does not clear the never-major bar. On the no-contact pool, where officer selection is the comparison, it holds `{python} pct(ct_["logistic regression (L1)"]["recall_no_contact"])` against `{python} pct(nc["officer selection"]["recall"])` for officers and `{python} pct(nc["prior-year giving"]["recall"])` for the prior-year ranking.
+The selected model holds `{python} pct(ct_["logistic regression (L1)"]["recall_all"])` of next-year converters in its top 1,000, `{python} f'{ct_["logistic regression (L1)"]["gain_vs_prior_year"]:.1f}'` points above the prior-year ranking (95% interval `{python} f'{ct_["logistic regression (L1)"]["gain_low"]:.1f}'` to `{python} f'{ct_["logistic regression (L1)"]["gain_high"]:.1f}'`), and it also clears the former major or $500 rule. For never-major donors every candidate, including the selected one, holds `{python} pct(ct_["logistic regression (L1)"]["recall_never_major"])`, which suggests they all find the same never-major converters and miss the same ones. That is `{python} pp(cd_[("never major", SELECTED, "prior-year giving")]["difference"], 1)` points above the prior-year ranking, but the interval (`{python} pp(cd_[("never major", SELECTED, "prior-year giving")]["low"], 1)` to `{python} pp(cd_[("never major", SELECTED, "prior-year giving")]["high"], 1)`) includes zero, so the model does not clear the never-major bar. On the no-contact pool, where officer selection is the comparison, it holds `{python} pct(ct_["logistic regression (L1)"]["recall_no_contact"])` against `{python} pct(nc["officer selection"]["recall"])` for officers and `{python} pct(nc["prior-year giving"]["recall"])` for the prior-year ranking, a comparison that is illustrative because the cultivation tables are invented. The test cohorts are also the years in which simulated contact shifted conversion toward the donors officers selected, so the Best Model Performance section checks how much of this gain holds without that influence.
 
 Beyond the rules, the choice suits the business problem. A list that development staff work from has to be explainable, and one coefficient per input is the plainest explanation available. The model also fits in `{python} f'{rt_["logistic regression (L1)"]["final_fit_seconds"]:.0f}'` seconds and scores a cohort in under a second, so it can be refit every year without special infrastructure.
 
@@ -2205,7 +2222,7 @@ import joblib
 FINAL_SPEC = chosen_spec(SELECTED, TUNE_START)
 FINAL_GRID = TUNE_GRIDS[SELECTED]
 
-def fit_final(train_end, spec=None, grid=None, target="y_12m", train_start=None):
+def fit_final(train_end, spec=None, grid=None, target="y_12m", train_start=None, data=None):
     """Tune by inner cross-validation on train_start to train_end, then fit on all of it.
 
     Defaults to the selected 12 month model on the FY2014 window. The tuning (the slow part) is cached;
@@ -2218,9 +2235,12 @@ def fit_final(train_end, spec=None, grid=None, target="y_12m", train_start=None)
                  train_start, train_end, [str(g) for g in grid]]
     if target != "y_12m":
         key_parts.append(target)   # appended only for other outcomes, so the 12 month keys are unchanged
+    if data is not None:
+        key_parts.append(key_value(data))
     key = hashlib.sha1(json.dumps(key_parts, default=str).encode()).hexdigest()[:16]
     tuning_path, meta_path = CACHE_DIR / f"final_{key}_tuning.parquet", CACHE_DIR / f"final_{key}_meta.json"
-    train = frame.filter(pl.col("t").is_between(train_start, train_end) & pl.col(target).is_not_null())
+    data = frame if data is None else data
+    train = data.filter(pl.col("t").is_between(train_start, train_end) & pl.col(target).is_not_null())
     if not RERUN and tuning_path.exists() and meta_path.exists():
         tuning_tbl, meta = pl.read_parquet(tuning_path), json.loads(meta_path.read_text())
     else:
@@ -2531,11 +2551,111 @@ band_101 = cal_bands.filter(pl.col("ranks") == "101 to 250").row(0, named=True)
 
 **Calibration.** Over the test cohorts the model predicted `{python} f"{pooled_ratio:.2f}"` times as many conversions as occurred, inside the 0.8 to 1.25 range, so under the second rule the probabilities are reported without correction. The first hundred names are close to right (`{python} pct(top_band["mean_predicted"], 1)` predicted against `{python} pct(top_band["observed_rate"], 1)` observed), while the middle of the list is overpredicted (`{python} pct(mid_band["mean_predicted"], 3)` against `{python} pct(mid_band["observed_rate"], 3)` at ranks 2,001 to 5,000). The ratio also varies by cohort, from `{python} f"{min(cal_ratio.values()):.2f}"` to `{python} f"{max(cal_ratio.values()):.2f}"`. The FY2025 check is a warning: there the model predicted only `{python} pct(fy25_ratio, 0)` of the conversions that happened, because the FY2026 influx roughly doubled the conversion rate. Its Brier score on the test cohorts (`{python} f"{brier_model:.5f}"`) is better than predicting the base rate for everyone (`{python} f"{brier_base:.5f}"`), but staff should read the probabilities as a ranking with rough magnitudes, and the calibration should be checked again once FY2027 outcomes are known.
 
-**What drives the score.** The L1 penalty kept `{python} n(n_active)` of the `{python} n(n_inputs)` inputs. The largest weights go to FY t giving and the largest single gift in FY t (odds ratios of `{python} f'{dv["prior_total"]["odds_ratio_per_sd"]:.2f}'` and `{python} f'{dv["largest_gift_t"]["odds_ratio_per_sd"]:.2f}'` per standard deviation of their logs), followed by FY t-1 giving. Being a former major donor multiplies the odds by `{python} f'{dv["former_major"]["odds_ratio_yes_vs_no"]:.1f}'` against an otherwise similar donor. A higher monthly sustainer amount lowers the odds, matching the group EDA's finding that sustainers convert less than their giving predicts. The sustainer flag and the indicator for a missing monthly amount are mirror images of each other, so the penalty splits their weight arbitrarily, and they should be read together. Contact by an officer raises the odds in training (`{python} f'{dv["contacted"]["odds_ratio_yes_vs_no"]:.1f}'` times), which is the program effect the flag is there to absorb, and it is switched off when donors are scored. The indicator for a missing "soft credit before FY t" marks the cohorts before FY2022, so its positive weight says those older cohorts converted somewhat more often at the same giving level. Donors scored today all have that indicator switched off, which pulls their probabilities down toward the recent base rate and may be part of why the model underpredicted the FY2026 influx. The penalty dropped `{python} dropped_text`, since the inputs above already carry what they would add.
+**What drives the score.** The L1 penalty kept `{python} n(n_active)` of the `{python} n(n_inputs)` inputs. The largest weights go to FY t giving and the largest single gift in FY t (odds ratios of `{python} f'{dv["prior_total"]["odds_ratio_per_sd"]:.2f}'` and `{python} f'{dv["largest_gift_t"]["odds_ratio_per_sd"]:.2f}'` per standard deviation of their logs), followed by FY t-1 giving. Being a former major donor multiplies the odds by `{python} f'{dv["former_major"]["odds_ratio_yes_vs_no"]:.1f}'` against an otherwise similar donor. A higher monthly sustainer amount lowers the odds, matching the group EDA's finding that sustainers convert less than their giving predicts. The sustainer flag and the indicator for a missing monthly amount are mirror images of each other, so the penalty splits their weight arbitrarily, and they should be read together. Contact by an officer raises the odds in training (`{python} f'{dv["contacted"]["odds_ratio_yes_vs_no"]:.1f}'` times), which is the simulated program effect the flag is there to absorb, and it is switched off when donors are scored. Two of these terms say nothing about PBS Utah's donors: the contact effect was written into this release, and age, which the model kept with a small weight, has no planted relationship with conversion, so any age effect here comes indirectly through other inputs. The weight on the largest gift may also differ in PBS Utah's records, where second gifts within a year are about half as common. The indicator for a missing "soft credit before FY t" marks the cohorts before FY2022, so its positive weight says those older cohorts converted somewhat more often at the same giving level. Donors scored today all have that indicator switched off, which pulls their probabilities down toward the recent base rate and may be part of why the model underpredicted the FY2026 influx. The penalty dropped `{python} dropped_text`, since the inputs above already carry what they would add.
 
 **One donor's score.** The table above breaks down the score of the never-major donor the check model ranked highest in FY2025, number `{python} n(example_rank)` overall. This donor gave `{python} usd(example_vals["prior_total"])` in FY2025 and `{python} usd(example_vals["prev_total"])` the year before, gave in `{python} n(example_vals["years_last5"])` of the last five years, and was `{python} n(example_vals["age_at_t"])` years old. Most of the score comes from the size of the FY2025 gift and total, with smaller contributions from steady giving. The donor `{python} "became" if example_vals["y_12m"] else "did not become"` a major donor in FY2026, a reminder that even near the top of the list conversion is uncommon: `{python} pct(band_101["observed_rate"], 0)` of donors ranked 101 to 250 converted in the test cohorts. This breakdown, coefficient times the donor's standardized input, is what the working queue in the Business Validation section shows for each donor.
 
 **Run time.** Tuning the penalty by inner cross-validation took `{python} f'{final_model["tune_seconds"] / 60:.0f}'` minutes on the final training data, fitting the final model took `{python} f'{final_model["fit_seconds"]:.0f}'` seconds on `{python} n(final_model["training_rows"])` donor-years, and scoring a cohort of `{python} n(fy25.height)` donors took `{python} f"{fy25_seconds:.2f}"` seconds. A yearly refit and rescoring needs nothing beyond an ordinary laptop.
+
+### Checks Prompted by the Data Release Notes
+
+After this notebook was first completed, the data release notes added several known issues. The most important for this model is that the cultivation and officer portfolio tables were invented as a proof of concept: they have no counterpart in PBS Utah's records, and simulated contact was written into the outcome, shifting conversion toward donors selected for cultivation from FY2023 on. The FY2022 to FY2024 test cohorts are exactly the affected years. The notes ask for propensity results with and without the contact indicator and for donors not selected for cultivation. Three checks follow. The rules set before they were run: none of them can change the selected model, since that choice was already made under the earlier rules, and each is reported as a sensitivity check.
+
+- **Without the contact flags.** The selected model is refit without the contacted and held-out flags, with the same grid and tuning.
+- **Donors not selected for cultivation.** Every model is scored on the test-cohort donors officers did not select, where simulated contact played no part.
+- **A test before the program.** The selected model is tested on the FY2018 to FY2021 cohorts, each trained on FY2014 through the year before. No donor in these cohorts was selected or contacted, so this is the cleanest measure of how well the model ranks donors by their own giving history. It is reported as the more trustworthy measure of propensity, but it cannot change the model.
+
+The notes also say that age has no planted relationship with conversion in this data, so a version without age is fit as well.
+
+```{python}
+#| label: release-note-runs
+
+NO_CONTACT_FEATURES = [f for f in FINAL_SPEC["features"] if f not in TRAINING_ONLY]
+SENSITIVITY = {
+    "without contact flags": {**FINAL_SPEC, "features": NO_CONTACT_FEATURES},
+    "without age": {**FINAL_SPEC, "features": [f for f in FINAL_SPEC["features"] if f != "age_at_t"]},
+}
+sensitivity_runs = {k: cached_nested(s, FINAL_GRID) for k, s in SENSITIVITY.items()}
+
+PRE_PROGRAM = [2018, 2019, 2020, 2021]   # cohorts with no cultivation selection or contact
+pre_program_run = cached_nested(FINAL_SPEC, FINAL_GRID, test_cohorts=PRE_PROGRAM)
+assert not frame.filter(pl.col("t").is_between(TUNE_START, max(PRE_PROGRAM)))["selected"].any()
+```
+
+```{python}
+#| label: release-note-results
+
+SENS_MODELS = {"selected model": TUNED[SELECTED],
+               **{f"selected model {k}": run[0] for k, run in sensitivity_runs.items()}}
+SENS_POOLS = {
+    "all eligible": test_scored,
+    "never major": test_never,
+    "no contact": no_contact,
+    "not selected for cultivation": test_scored.filter(~pl.col("selected")),
+}
+
+def pool_boot(df, preds):
+    for name, p in preds.items():
+        df = df.join(p.rename({"score": f"score__{name}"}), on=["constituent_id", "t"], how="left")
+    return bootstrap(df, {"prior-year giving": "prior_total", "former major or $500": "rule_former_or_500",
+                          **{name: f"score__{name}" for name in preds}})
+
+sens_rows, sens_boots = [], {}
+for pool, df in SENS_POOLS.items():
+    b = sens_boots[pool] = pool_boot(df, SENS_MODELS)
+    for name in SENS_MODELS:
+        d_ = paired_difference(b, name, "prior-year giving")
+        sens_rows.append({"pool": pool, "model": name, "converters": float((df["y"] * df["w"]).sum()),
+                          "recall": b["point"][name][0], "prior_year_recall": b["point"]["prior-year giving"][0],
+                          "gain": 100 * d_["difference"], "gain_low": 100 * d_["low"], "gain_high": 100 * d_["high"]})
+sensitivity = pl.DataFrame(sens_rows)
+sv = {(r["pool"], r["model"]): r for r in sensitivity.iter_rows(named=True)}
+flag_effect = paired_difference(sens_boots["all eligible"], "selected model without contact flags", "selected model")
+age_effect = paired_difference(sens_boots["all eligible"], "selected model without age", "selected model")
+show(sensitivity.with_columns(pl.col("converters").round(0), pl.col("gain", "gain_low", "gain_high").round(1)),
+     pct_cols=["recall", "prior_year_recall"],
+     caption="Sensitivity checks on the FY2022 to FY2024 test cohorts: recall at 1,000 and the paired gain over the prior-year ranking (percentage points)")
+```
+
+```{python}
+#| label: pre-program-results
+
+pre_df = scored.filter(pl.col("t").is_in(PRE_PROGRAM)).join(
+    pre_program_run[0].rename({"score": "model_score"}), on=["constituent_id", "t"], how="left")
+pre_rows = []
+for g, df in (("all eligible", pre_df), ("never major", pre_df.filter(~pl.col("former_major")))):
+    b = bootstrap(df, {"model": "model_score", "prior-year giving": "prior_total", "former major or $500": "rule_former_or_500"})
+    d_ = paired_difference(b, "model", "prior-year giving")
+    r_ = paired_difference(b, "model", "former major or $500")
+    pre_rows.append({"group": g, "converters": int(df["y"].sum()), "model_recall": b["point"]["model"][0],
+                     "prior_year_recall": b["point"]["prior-year giving"][0],
+                     "gain": 100 * d_["difference"], "gain_low": 100 * d_["low"], "gain_high": 100 * d_["high"],
+                     "gain_vs_rule": 100 * r_["difference"], "gain_vs_rule_low": 100 * r_["low"]})
+pre_program = pl.DataFrame(pre_rows)
+pp_ = {r["group"]: r for r in pre_program.iter_rows(named=True)}
+show(pre_program.with_columns(pl.col("^gain.*$").round(1)), pct_cols=["model_recall", "prior_year_recall"],
+     caption="Test on the FY2018 to FY2021 cohorts, before the cultivation program: recall at 1,000 and paired gains (percentage points)")
+```
+
+```{python}
+#| label: release-note-checks
+
+pre_all, pre_never = pp_["all eligible"], pp_["never major"]
+ns_ = sv[("not selected for cultivation", "selected model")]
+assert flag_effect["low"] == flag_effect["high"] == 0          # the contact flags do not change the ranking
+assert pre_all["gain_low"] > 0 and pre_never["gain_low"] < 0     # clears before the program, but not for never-major donors
+assert ns_["gain_low"] < 0 and age_effect["low"] >= 0 and pre_all["gain_vs_rule_low"] > 0
+assert pre_all["gain"] < 0.5 * oos_r["gain"]                     # "less than half the size"
+sel_share = float(test_scored.filter(pl.col("y") == 1)["selected"].mean())
+```
+
+**The contact flags do not change the ranking.** Refit without them, the model puts exactly the same converters in each year's top 1,000 (a paired difference of `{python} pp(flag_effect["difference"], 1)` points). Their weight in training only shifts the probabilities of contacted donors, which are switched off when scoring anyway.
+
+**Most of the test-cohort converters were donors officers selected.** In the FY2022 to FY2024 cohorts, `{python} pct(sel_share, 0)` of converters had been selected for cultivation, because simulated contact steered conversion toward them. Among the donors officers did not select, the model holds `{python} pct(ns_["recall"])` of the `{python} n(ns_["converters"])` converters against `{python} pct(ns_["prior_year_recall"])` for the prior-year ranking, a gain of `{python} f'{ns_["gain"]:.1f}'` points whose interval (`{python} f'{ns_["gain_low"]:.1f}'` to `{python} f'{ns_["gain_high"]:.1f}'`) is too wide to say anything.
+
+**Before the program, the gain is real but smaller.** On the FY2018 to FY2021 cohorts, where no donor was selected or contacted, the model holds `{python} pct(pre_all["model_recall"])` of `{python} n(pre_all["converters"])` converters against `{python} pct(pre_all["prior_year_recall"])` for the prior-year ranking, a gain of `{python} f'{pre_all["gain"]:.1f}'` points (`{python} f'{pre_all["gain_low"]:.1f}'` to `{python} f'{pre_all["gain_high"]:.1f}'`). It still clears the bar and the former major or $500 rule, but the gain is less than half the size of the gain on the FY2022 to FY2024 cohorts. One possible reason is that officers in the simulation chose donors who look strong on several giving measures at once, such as a large single gift or a past major year, and simulated contact then lifted those donors, which would reward a model built on the same measures more than a ranking on prior-year giving alone. For never-major donors the gain is `{python} f'{pre_never["gain"]:.1f}'` points (`{python} f'{pre_never["gain_low"]:.1f}'` to `{python} f'{pre_never["gain_high"]:.1f}'`), so the never-major result is the same as before: no measurable improvement over the ranking. Under the rule set for these checks, this result does not change the model, but it is the more trustworthy estimate of how much the model adds through giving history alone.
+
+**Age does not help.** Without age the model holds `{python} pct(sv[("all eligible", "selected model without age")]["recall"])` of test converters, `{python} pp(age_effect["difference"], 1)` points more than with it (`{python} pp(age_effect["low"], 1)` to `{python} pp(age_effect["high"], 1)`), which fits the release note that age has no planted relationship. On PBS Utah's records age may matter, so it is worth keeping as an input to test.
 
 ## Longer Windows and Giving Tier
 
@@ -2848,7 +2968,7 @@ gain_value = gain_per_year * mean_conv_total
 perfect_value = oos_r["converters"] / per_year * mean_conv_total
 ```
 
-On the test cohorts the selected model's list of 1,000 held `{python} f"{found['selected model']:.1f}"` converters a year, against `{python} f"{found['prior-year giving']:.1f}"` for a list ranked by prior-year giving, about `{python} f"{gain_per_year:.0f}"` more a year. In FY2025, the year of the influx, the counts were `{python} n(found_25["selected model"])` and `{python} n(found_25["prior-year giving"])`. A converter gave `{python} usd(mean_conv_total)` on average in the conversion year (the median is `{python} usd(median_conv_total)`, since most land just over the line), about `{python} usd(mean_increase)` more than in the year before. Only `{python} pct(stay, 0)` of new major donors were still major donors the following year.
+All dollar figures here describe this synthetic release, so they show the scale of the comparison rather than PBS Utah's actual revenue, and the test-cohort gain is the larger, contact-influenced one. On the test cohorts the selected model's list of 1,000 held `{python} f"{found['selected model']:.1f}"` converters a year, against `{python} f"{found['prior-year giving']:.1f}"` for a list ranked by prior-year giving, about `{python} f"{gain_per_year:.0f}"` more a year. In FY2025, the year of the influx, the counts were `{python} n(found_25["selected model"])` and `{python} n(found_25["prior-year giving"])`. A converter gave `{python} usd(mean_conv_total)` on average in the conversion year (the median is `{python} usd(median_conv_total)`, since most land just over the line), about `{python} usd(mean_increase)` more than in the year before. Only `{python} pct(stay, 0)` of new major donors were still major donors the following year.
 
 Put in dollars, the converters on the model's list give about `{python} usd(value.filter(pl.col("ranking") == "selected model")["conversion_year_giving_per_year"][0])` a year in their conversion year, roughly `{python} pct(conv_value_share, 0)` of a $2 million gap, and the model's edge over the simple ranking is worth about `{python} usd(gain_value)` a year. These figures count only the conversion year and only donors who would have converted anyway, since contact effects are outside this model, so they understate what a cultivated list could produce. Even so, the scale is clear. A perfect list that held every converter would bring in about `{python} usd(perfect_value)` a year in conversion-year giving, so no ranking of current non-major donors, however good, closes a $2 million gap through new major donors alone.
 
@@ -2998,13 +3118,177 @@ The 12 month probabilities in the immediate segment add up to about `{python} f"
 
 Measured against the success criteria in the revised business problem, the results are mixed but useful:
 
-- **Recall at 1,000 for the 12 month outcome: met.** The selected model beats the prior-year ranking on the test cohorts under the 95% paired rule and clears the former major or $500 rule. On the FY2025 check the gain points the same way but is not significant on its own.
+- **Recall at 1,000 for the 12 month outcome: met.** The selected model beats the prior-year ranking on the test cohorts under the 95% paired rule and clears the former major or $500 rule. On the FY2025 check the gain points the same way but is not significant on its own, and on the cohorts before the cultivation program the gain is smaller but still clears the bar.
 - **Never-major donors: not met at 12 months.** No model separates never-major converters from the prior-year ranking at 12 months. The 5 year model is the one place where never-major donors gain measurably.
 - **3 to 5 year outcome: met, as a projection.** Both longer models beat the ranking, and both labeled checks agree.
 - **Tier: not achievable with these data.** The tier is reported as an expected mix.
 - **Calibration: adequate on the test cohorts, weak under the influx.** Probabilities should be read as an ordering with rough magnitudes until they can be rechecked.
 
-The model is good enough to replace a simple giving ranking as the way the cultivation list is built, and the working queue gives staff a list they can explain. It is not, and could not be, a plan to close the funding gap on its own: new major donors from the eligible pool are worth tens of thousands of dollars a year in their first year, and fewer than half stay major. The larger levers are in what the data show around the model: officer contact raises conversion, and keeping new major donors at that level after their first year would multiply the value of every conversion the list produces.
+On this data, the method is good enough to replace a simple giving ranking as the way a cultivation list is built, and the working queue shows the kind of list staff could explain. Whether it does the same on PBS Utah's records is the test to run next. Even if it does, it is not, and could not be, a plan to close the funding gap on its own: new major donors from the eligible pool are worth tens of thousands of dollars a year in their first year, and fewer than half stay major. The larger lever in this data is keeping new major donors at that level after their first year, which would multiply the value of every conversion a list produces. The next section adds a ranking of current major donors at risk of dropping below $1,200.
+
+## Major Donor Retention
+
+PBS Utah's major gift officers told us they are most interested in identifying current major donors at risk of dropping off, and the donor-level touchpoints after a donor becomes major (welcome letters, monthly updates, thank-you and birthday cards) are not recorded in the donor database. So this section ranks current major donors by their risk of falling below $1,200 the next year and reports the dollars at risk. It is a prediction of who is likely to drop, not an estimate of how much outreach could recover, since the data hold nothing about what outreach changes.
+
+The setup mirrors the conversion model. Each row is a major donor at the end of FY t (under the household rule), the target is not being a major donor in FY t+1, and the features are the giving-history inputs at June 30 of FY t, plus the number of earlier major years and the years since the last one. Age is left out, since it has no planted relationship in this release, and the cultivation flags do not apply because the program selected non-major donors. The model is the same L1 logistic regression with the same grid, trained on FY2014 onward and tested on FY2022 to FY2024 one cohort at a time, with FY2025 as a labeled check. Unlike conversion, dropping is common, so it is measured by ROC AUC and by the share of droppers and of lost dollars in the top quarter of each year's list. The benchmark is the simple rule that donors closest to the $1,200 line, the lowest givers among major donors, are the most at risk.
+
+```{python}
+#| label: retention-data
+
+next_year = person_years.select("constituent_id", t=pl.col("fy") - 1, next_total="total", next_major="major")
+major_years = person_years.filter(pl.col("major")).select("constituent_id", major_fy=pl.col("fy"))
+retention = person_years.filter(pl.col("major") & pl.col("fy").is_between(1999, 2025)).select(
+    "constituent_id", "couple_id", t=pl.col("fy").cast(pl.Int32), prior_total="total")
+# former major: also major in some earlier year
+earlier = (retention.select("constituent_id", "t").join(major_years, on="constituent_id")
+           .filter(pl.col("major_fy") < pl.col("t")).select("constituent_id", "t").unique()
+           .with_columns(former_major=pl.lit(True)))
+retention = retention.join(earlier, on=["constituent_id", "t"], how="left").with_columns(pl.col("former_major").fill_null(False))
+for step in (add_base_features, add_era_consistent, add_engineered):
+    retention = step(retention, clean, person_years)
+retention = (
+    fill_known_zeros(retention)
+    .join(next_year, on=["constituent_id", "t"], how="left")
+    .with_columns(next_total=pl.col("next_total").fill_null(0.0), next_major=pl.col("next_major").fill_null(False))
+    .with_columns(y_drop=~pl.col("next_major"),
+                  decline=pl.max_horizontal(pl.col("prior_total") - pl.col("next_total"), pl.lit(0.0)),
+                  closest_to_line=-pl.col("prior_total"),   # benchmark: the lowest givers among major donors first
+                  new_major=(pl.col("major_years_before") == 0).cast(pl.Int32))
+    .sort("t", "constituent_id")
+)
+assert retention.select("constituent_id", "t").is_unique().all()
+
+RETENTION_FEATURES = [f for f in FEATURE_SETS["group EDA use list"] if f not in (*TRAINING_ONLY, "age_at_t")] + [
+    "major_years_before", "years_since_last_major"]
+RETENTION_SPEC = {**SHORTLIST[SELECTED], "name": "major donor retention (L1)", "features": RETENTION_FEATURES,
+                  "train_start": TUNE_START}
+retention_counts = (retention.filter(pl.col("t") >= TUNE_START).group_by("t")
+                    .agg(major_donors=pl.len(), dropped=pl.col("y_drop").sum(), still_give=(pl.col("y_drop") & (pl.col("next_total") > 0)).sum(),
+                         stopped=(pl.col("next_total") == 0).sum(), giving=pl.col("prior_total").sum(), decline=pl.col("decline").sum())
+                    .sort("t"))
+rc = retention_counts.filter(pl.col("t").is_between(2021, 2025))
+show(retention_counts.with_columns(pl.col("giving", "decline").round(0)),
+     caption="Major donors each year, how many fell below $1,200 the next year, and the dollars they gave and lost")
+```
+
+```{python}
+#| label: retention-model
+
+retention_run = cached_nested(RETENTION_SPEC, FINAL_GRID, data=retention, target="y_drop")
+retention_check = cached_nested(RETENTION_SPEC, FINAL_GRID, data=retention, target="y_drop", test_cohorts=[2025])
+
+RET_K = 0.25   # the top quarter of each year's major donors
+
+def retention_eval(cohorts, preds, reps=REPS, seed=SEED):
+    """AUC and the top-quarter share of droppers and lost dollars, for the model and the benchmarks,
+    with couple-clustered bootstrap intervals (paired across rankings)."""
+    df = retention.filter(pl.col("t").is_in(cohorts)).join(preds.rename({"score": "model"}), on=["constituent_id", "t"])
+    scores = {"model": "model", "closest to the $1,200 line": "closest_to_line", "new major donor": "new_major"}
+    couples = df["couple_id"].unique().sort()
+    idx = couples.search_sorted(df["couple_id"]).to_numpy()
+    y, loss, t = df["y_drop"].cast(pl.Float64).to_numpy(), df["decline"].to_numpy(), df["t"].to_numpy()
+    s = {k: df[c].cast(pl.Float64).to_numpy() for k, c in scores.items()}
+    rng = np.random.default_rng(seed)
+
+    def measures(w):
+        out = {}
+        for k, sc in s.items():
+            auc = roc_auc_score(y, sc, sample_weight=w)
+            top_drop = top_loss = 0.0
+            for c in np.unique(t):
+                m = t == c
+                # rank within the cohort with random tie-breaking, take the top quarter by weight
+                order = np.lexsort((rng.random(m.sum()), -sc[m]))
+                ww = w[m][order]
+                keep = np.cumsum(ww) <= RET_K * ww.sum()
+                top_drop += (ww * y[m][order])[keep].sum()
+                top_loss += (ww * loss[m][order])[keep].sum()
+            out[k] = (auc, top_drop / (w * y).sum(), top_loss / (w * loss).sum())
+        return out
+
+    point = measures(np.ones(len(y)))
+    draws = {k: [] for k in s}
+    for _ in range(reps):
+        w = np.bincount(rng.integers(0, len(couples), len(couples)), minlength=len(couples))[idx].astype(float)
+        for k, v in measures(w).items():
+            draws[k].append(v)
+    draws = {k: np.array(v) for k, v in draws.items()}
+    rows = []
+    for k in s:
+        lo, hi = np.quantile(draws[k], [0.025, 0.975], axis=0)
+        diff = draws[k][:, 0] - draws["closest to the $1,200 line"][:, 0]
+        rows.append({"ranking": k, "major_donors": len(y), "dropped": int(y.sum()), "auc": point[k][0], "auc_low": lo[0], "auc_high": hi[0],
+                     "auc_gain_vs_line": point[k][0] - point["closest to the $1,200 line"][0],
+                     "auc_gain_low": np.quantile(diff, 0.025), "auc_gain_high": np.quantile(diff, 0.975),
+                     "droppers_in_top_quarter": point[k][1], "lost_dollars_in_top_quarter": point[k][2]})
+    return pl.DataFrame(rows)
+
+ret_test = retention_eval(TEST_COHORTS, retention_run[0])
+ret_check = retention_eval([2025], retention_check[0])
+rt = {r["ranking"]: r for r in ret_test.iter_rows(named=True)}
+rk_ = {r["ranking"]: r for r in ret_check.iter_rows(named=True)}
+show(pl.concat([ret_test.with_columns(cohorts=pl.lit("FY2022 to FY2024")), ret_check.with_columns(cohorts=pl.lit("FY2025 check"))])
+     .select("cohorts", "ranking", "major_donors", "dropped", "auc", "auc_low", "auc_high", "auc_gain_vs_line",
+             "auc_gain_low", "auc_gain_high", "droppers_in_top_quarter", "lost_dollars_in_top_quarter")
+     .with_columns(pl.col("auc", "auc_low", "auc_high", "auc_gain_vs_line", "auc_gain_low", "auc_gain_high").round(3)),
+     pct_cols=["droppers_in_top_quarter", "lost_dollars_in_top_quarter"],
+     caption="Ranking major donors by risk of falling below $1,200 the next year")
+```
+
+```{python}
+#| label: retention-list
+
+# current major donors: major in FY2026, with features as of June 30, 2026
+risk_rows = person_years.filter(pl.col("major") & (pl.col("fy") == LIST_FY)).select(
+    "constituent_id", "couple_id", t=pl.col("fy").cast(pl.Int32), prior_total="total")
+risk_rows = risk_rows.join(
+    risk_rows.select("constituent_id", "t").join(major_years, on="constituent_id").filter(pl.col("major_fy") < pl.col("t"))
+    .select("constituent_id", "t").unique().with_columns(former_major=pl.lit(True)),
+    on=["constituent_id", "t"], how="left").with_columns(pl.col("former_major").fill_null(False))
+for step in (add_base_features, add_era_consistent, add_engineered):
+    risk_rows = step(risk_rows, clean, person_years)
+risk_rows = fill_known_zeros(risk_rows)
+
+retention_model = fit_final(2025, spec=RETENTION_SPEC, grid=FINAL_GRID, target="y_drop", train_start=TUNE_START, data=retention)
+X_risk, _ = design(risk_rows, RETENTION_FEATURES)
+# share of a year's giving that donors who dropped below $1,200 lost, on average, in the training years
+dropped_train = retention.filter(pl.col("t").is_between(TUNE_START, 2025) & pl.col("y_drop"))
+share_lost = float((dropped_train["decline"] / dropped_train["prior_total"]).mean())
+risk_list = (
+    risk_rows.with_columns(drop_probability=pl.Series(predict_score(retention_model["estimator"], X_risk)))
+    .with_columns(dollars_at_risk=pl.col("drop_probability") * share_lost * pl.col("prior_total"),
+                  new_major_donor=pl.col("major_years_before") == 0)
+    .sort("drop_probability", descending=True)
+    .with_columns(risk_rank=pl.int_range(1, pl.len() + 1))
+    .select("risk_rank", "constituent_id", "drop_probability", fy2026_giving="prior_total", dollars_at_risk="dollars_at_risk",
+            new_major_donor="new_major_donor", earlier_major_years="major_years_before", sustainer="sustainer")
+)
+risk_list.write_csv(OUTPUT_DIR / "major_donor_risk_FY2026.csv")
+top_q = risk_list.head(round(RET_K * risk_list.height))
+show(risk_list.head(10).with_columns(pl.col("drop_probability").round(2), pl.col("dollars_at_risk").round(0)),
+     caption="The ten FY2026 major donors most at risk of falling below $1,200 in FY2027")
+```
+
+```{python}
+#| label: retention-checks
+
+assert rt["model"]["auc_gain_low"] > 0                       # beats the closest-to-the-line benchmark on paired draws
+assert rt["model"]["auc"] > rt["new major donor"]["auc"]     # and edges the new-major rule, though not on paired draws
+drop_rate = float(rc["dropped"].sum() / rc["major_donors"].sum())
+mean_decline = float(rc["decline"].mean())
+kept_giving = float(rc["still_give"].sum() / rc["dropped"].sum())
+# what a year's new major donors gave in their conversion year, same cohorts
+new_major_giving = float(converters.filter(pl.col("t").is_between(2021, 2025))["conversion_total"].sum() / 5)
+assert kept_giving > 0.5
+```
+
+Of the major donors in FY2021 to FY2025, `{python} pct(drop_rate, 0)` fell below $1,200 the following year, and the decline in major donors' giving came to about `{python} usd(mean_decline)` a year, compared with about `{python} usd(new_major_giving)` given by a year's new major donors in their conversion year. `{python} pct(kept_giving, 0)` of those who dropped kept giving at a lower level rather than stopping.
+
+The risk model ranks them better than the simple benchmark, but only modestly. On the FY2022 to FY2024 test cohorts its ROC AUC is `{python} f'{rt["model"]["auc"]:.2f}'` (95% interval `{python} f'{rt["model"]["auc_low"]:.2f}'` to `{python} f'{rt["model"]["auc_high"]:.2f}'`), against `{python} f'{rt["closest to the $1,200 line"]["auc"]:.2f}'` for ranking the lowest givers first, a paired gain of `{python} f'{rt["model"]["auc_gain_vs_line"]:.3f}'` (`{python} f'{rt["model"]["auc_gain_low"]:.3f}'` to `{python} f'{rt["model"]["auc_gain_high"]:.3f}'`). A simpler rule, flagging new major donors, reaches `{python} f'{rt["new major donor"]["auc"]:.2f}'`. The top quarter of the model's list holds `{python} pct(rt["model"]["droppers_in_top_quarter"], 0)` of the donors who dropped and `{python} pct(rt["model"]["lost_dollars_in_top_quarter"], 0)` of the dollars lost, so the largest losses come from bigger donors whose chance of dropping is lower. On the FY2025 check the model does better, with an AUC of `{python} f'{rk_["model"]["auc"]:.2f}'`, but with `{python} n(rk_["model"]["dropped"])` donors who dropped the interval is wide.
+
+The FY2026 list ranks the `{python} n(risk_list.height)` current major donors by their chance of falling below $1,200 in FY2027. Dollars at risk are each donor's probability times their FY2026 giving times the average share of giving lost by donors who dropped in the training years (`{python} pct(share_lost, 0)`). Across the list that comes to about `{python} usd(risk_list["dollars_at_risk"].sum())`, and the top quarter accounts for `{python} usd(top_q["dollars_at_risk"].sum())`. These are dollars at risk, not dollars an outreach program could recover. The full list is saved as `outputs/major_donor_risk_FY2026.csv`.
+
+As with conversion, this shows that the method works on this data. Retention is the more valuable target to test on PBS Utah's records, and recording stewardship touchpoints with a holdout group would let PBS Utah learn which of them keep major donors at that level.
 
 ## Results
 
@@ -3033,9 +3317,19 @@ results = pl.DataFrame([
                r5["all_gain"], r5["all_low"], r5["all_high"], r5["recall_never_major"], lg[(o5, "prior-year giving")]["recall_never_major"]),
     result_row("within 5 years", "FY2021 check", m5, lc[o5]["model_recall"], lc[o5]["prior_year_recall"],
                lc[o5]["gain"], lc[o5]["gain_low"], lc[o5]["gain_high"]),
+    result_row("12 months", "before the program, FY2018 to FY2021", SELECTED, pre_all["model_recall"], pre_all["prior_year_recall"],
+               pre_all["gain"], pre_all["gain_low"], pre_all["gain_high"], pre_never["model_recall"], pre_never["prior_year_recall"]),
+    result_row("12 months", "not selected for cultivation, FY2022 to FY2024", SELECTED, ns_["recall"], ns_["prior_year_recall"],
+               ns_["gain"], ns_["gain_low"], ns_["gain_high"]),
 ])
 # every labeled check clears the bar except the 12 month FY2025 check, as the text says
 checks_clear = results.filter(pl.col("setting").str.ends_with("check")).select("outcome", "clears_bar").rows()
+retention_summary = pl.DataFrame([
+    {"setting": s, "major_donors": r["model"]["major_donors"], "dropped": r["model"]["dropped"], "model_auc": r["model"]["auc"],
+     "closest_to_line_auc": r["closest to the $1,200 line"]["auc"], "new_major_rule_auc": r["new major donor"]["auc"],
+     "droppers_in_top_quarter": r["model"]["droppers_in_top_quarter"]}
+    for s, r in (("test, FY2022 to FY2024", rt), ("FY2025 check", rk_))
+])
 assert checks_clear == [("12 months", False), ("within 3 years", True), ("within 5 years", True)]
 leaders = screen_table.filter(pl.col("model").is_in(clears[("all eligible", "prior-year giving")]))["recall_all"]
 assert leaders.max() - leaders.min() < 0.016   # the screen's leaders are within about a point and a half
@@ -3044,7 +3338,17 @@ show(results.with_columns(pl.col("gain", "gain_low", "gain_high").round(1)),
      caption="Final results: recall at 1,000 against the prior-year ranking, with the paired gain in percentage points and 95% interval")
 ```
 
+```{python}
+#| label: results-retention
+
+show(retention_summary.with_columns(pl.col("model_auc", "closest_to_line_auc", "new_major_rule_auc").round(2)),
+     pct_cols=["droppers_in_top_quarter"],
+     caption="Major donor retention: ranking current major donors by risk of falling below $1,200 the next year (ROC AUC)")
+```
+
 The selected 12 month model, an L1-penalized logistic regression with `{python} n(n_active)` active inputs, mostly giving history, holds `{python} pct(oos_r["recall"])` of next-year converters in a list of 1,000 on the test cohorts, against `{python} pct(oos_r["prior_year_recall"])` for the prior-year ranking that PBS Utah could use today. It fits in seconds, scores a year of donors in a fraction of a second, and its in-sample and out-of-sample recall differ by only `{python} pp(ins["recall"] - oos_r["recall"], 1)` points. The 3 year model (the same regression) and the 5 year model (an explainable boosting machine) also beat the ranking, and every labeled check except the 12 month FY2025 check clears the bar on its own.
+
+Those test cohorts are the years in which simulated contact steered conversion toward the donors officers selected. On the cohorts before the cultivation program, the cleaner test, the model's gain is smaller, `{python} f'{pre_all["gain"]:.1f}'` points (`{python} f'{pre_all["gain_low"]:.1f}'` to `{python} f'{pre_all["gain_high"]:.1f}'`), and it still clears the bar. That is the better estimate of what giving history alone adds. The major donor retention model ranks current major donors by risk of dropping with an AUC of `{python} f'{rt["model"]["auc"]:.2f}'`, modestly better than ranking the lowest givers first.
 
 ### What the Modeling Process Showed
 
@@ -3052,30 +3356,36 @@ The selected 12 month model, an L1-penalized logistic regression with `{python} 
 - **Giving history is the signal.** The group EDA's 18-input use list did as well as any larger set, solicitation and Passport viewing added nothing once giving was known, and constituent type added nothing either. The engineered features moved converters higher within the list without adding converters to it.
 - **More data and more tuning changed little.** Training on cohorts back to FY1999, with or without weighting recent years, did not measurably change recall. The four tuning measures picked different settings, but those settings gave the same results, and full tuning matched the light grids. The order of the first 1,000 donors is stable once a model has prior-year giving and former major status.
 - **Never-major donors are the hard part.** At 12 months no model separated never-major converters from the prior-year ranking. Only the 5 year model did, by a small margin.
+- **The test cohorts flattered the model.** Simulated contact concentrated conversion among officer-selected donors in FY2022 to FY2024, and on the cohorts before the program the model's gain over the prior-year ranking was less than half as large. A test period free of program effects matters as much as the model.
 - **The tier is not predictable** from giving history, and is reported as an expected mix.
+- **Retention is predictable, modestly.** A ranking of current major donors by risk of dropping below $1,200 beat the simple benchmark, though the largest dollar losses come from bigger donors with a lower chance of dropping.
 - **Rules set in advance shaped the result.** They kept the comparisons honest when the test cohorts could not separate the options, which happened often. They led to testing the weighted window even though the plain comparison had found nothing, to keeping average precision as the tuning measure, to choosing the simplest of several equal models, and to switching to the boosting machine for the 5 year outcome when it won on the evidence.
 
 ### Can the Results Solve the Business Problem?
 
-In part. The analytic goal is met: the model beats the benchmark the team set, for the 12 month list and as a projection for the longer window, and it comes with a working queue that development staff can read and act on. The model is ready to replace a ranking by prior-year giving as the way the cultivation list is built.
+In part, and as a method rather than a finding. On this data the analytic goal is met: the model beats the benchmark the team set, for the 12 month list and as a projection for the longer window, and it comes with a working queue that development staff could read and act on. Because the data are synthetic, that shows the method is worth testing on PBS Utah's records, not that it will beat a prior-year ranking there. The cleaner pre-program test suggests the gain to expect is a few points of recall, not seven.
 
-The business goal is larger than any ranking can reach. On the test cohorts the model's list held about `{python} f"{gain_per_year:.0f}"` more converters a year than the simple ranking, worth roughly `{python} usd(gain_value)`, and even a perfect list would bring in about `{python} usd(perfect_value)` a year in conversion-year giving against a gap of $2 million. Finding the right donors is necessary but not sufficient. What happens next, officer contact and keeping new major donors at that level beyond their first year (only `{python} pct(stay, 0)` were still major donors the next year), matters at least as much as who is on the list.
+The business goal is larger than any ranking can reach. On the test cohorts the model's list held about `{python} f"{gain_per_year:.0f}"` more converters a year than the simple ranking, worth roughly `{python} usd(gain_value)`, and even a perfect list would bring in about `{python} usd(perfect_value)` a year in conversion-year giving against a gap of $2 million. Finding the right donors is necessary but not sufficient. What happens next, cultivation and keeping new major donors at that level beyond their first year (only `{python} pct(stay, 0)` were still major donors the next year), matters at least as much as who is on the list. In this data, major donors who fall below $1,200 give up about `{python} usd(mean_decline)` a year, which is why retention is the first test recommended below and the target PBS Utah's major gift officers asked about.
 
 ### Risks and Limitations
 
 - **The FY2026 influx.** The model predicted only about half of the FY2025 cohort's conversions, and its FY2025 gain over the ranking is not significant on its own. Conversion behavior after the funding cut may not match the years the model learned from.
 - **Small numbers.** The 12 month test rests on `{python} n(oos_r["converters"])` converters, only `{python} n(int(test_never["y"].sum()))` of them never-major donors, so gains of a few points cannot be told apart from noise.
+- **Synthetic data.** Every result comes from a synthetic release. The cultivation tables are invented and simulated contact shapes the FY2022 to FY2024 outcomes, age has no planted relationship, and second gifts are twice as common as in PBS Utah's records. The results show which methods work, not what PBS Utah's donors will do.
 - **Contact is not modeled.** The list ranks donors by their own chance of converting. It does not estimate who would respond most to an officer's contact, which was out of scope.
 - **The longer windows are projections.** The 5 year model was tested on cohorts from the legacy era, before the move to Unite and the rise of sustaining.
 - **Probabilities are rough.** They are close at the top of the list and too high in the middle, so they should be read as an ordering with rough magnitudes.
 
 ### Recommendations
 
-1. **Build next year's cultivation list from the model**, starting with the immediate-priority segment and, within the nurture segment, with the donors both longer models agree on.
-2. **Keep the random holdout in the cultivation program.** It is what made the contact effect measurable, and it would let a future model estimate who responds to contact rather than who converts anyway.
-3. **Recheck calibration once FY2027 outcomes are known**, and refit every year on the newest cohort.
-4. **Pair the list with a plan to keep new major donors**, since most do not stay at that level the following year.
-5. **For the group synthesis**, compare the individual modeling notebooks on the same bars and test cohorts, and note where the team's results agree on the main findings here: simple models, giving history as the signal, and the difficulty of never-major donors.
+Because this data validates methods rather than describing PBS Utah's donors, the recommendations are tests PBS Utah could run on its own records, in rough order of value:
+
+1. **Test the major donor retention ranking.** Rank current major donors by risk of falling below $1,200 with the method in the Major Donor Retention section, and check it against who actually drops the next year. Retention puts more dollars at stake than conversion in this data, and it is what the major gift officers asked for.
+2. **Backtest the conversion model against a prior-year giving ranking** on PBS Utah's records, with the same time-based design: train on earlier years, test on later ones, compare recall at the list size officers can work, and report never-major donors separately. The release notes put the system cutover in May 2020 rather than FY2021, so the era rules in Data Preparation would need to be reset.
+3. **Start logging cultivation contacts and keep a random holdout.** The contact results here are simulated, but they show what such records would make possible: measuring whether contact works, and ranking donors by how much contact changes their odds rather than how likely they are to give anyway. The same goes for stewardship touchpoints after a donor becomes major.
+4. **Save a snapshot of capacity ratings every year.** PBS Utah's capacity ratings were nearly all created in the most recent year, so they cannot yet train a model on past years. Yearly snapshots would make them usable within a few years, and capacity is the most likely way to find never-major prospects that giving history misses.
+5. **Recheck calibration after the funding cut** and refit every year on the newest cohort.
+6. **For the group synthesis**, compare the individual modeling notebooks on the same bars and test cohorts, including the pre-program test, and note where the team's results agree.
 
 ## Appendix
 

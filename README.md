@@ -94,23 +94,28 @@ First-time donors nearly doubled in FY2026 (4,530 to 8,801), and 26% of donors w
 
 The modeling notebook uses the team's agreed definitions from the group EDA (the shared `build_panel.py`), tests every option with time-based backtests on the FY2022 to FY2024 cohorts, and compares models with paired, couple-clustered bootstrap intervals. Decision rules were set before each comparison was run, and the FY2025 cohort was held back until the model was chosen.
 
+> **About these results.** The course data is a synthetic release modeled on PBS Utah's systems, so these results validate methods, not findings about PBS Utah's donors. The cultivation tables were invented as a proof of concept, and simulated contact shapes the FY2022 to FY2024 outcomes, so the notebook also tests the model on FY2018 to FY2021, before the program. The recommendations are framed as tests PBS Utah could run on its own records.
+
 ### Results
 
 | Outcome | Model | Recall at 1,000 | Prior-year giving ranking | Paired gain (95% interval) |
 |---|---|---|---|---|
 | Major within 12 months, FY2022 to FY2024 | L1 logistic regression | **82.8%** | 75.4% | +7.4 points (2.6 to 12.3) |
 | Same, FY2025 check (held out) | L1 logistic regression | 75.3% | 69.2% | +6.1 points (-1.3 to 13.7) |
+| Same, before the cultivation program, FY2018 to FY2021 | L1 logistic regression | 85.3% | 82.5% | +2.7 points (0.3 to 5.3) |
 | Major within 3 years, FY2021 to FY2022 | L1 logistic regression | 66.4% | 58.8% | +7.6 points (3.3 to 12.3) |
 | Major within 5 years, FY2016 to FY2020 | Explainable boosting machine | 64.0% | 58.4% | +5.5 points (3.2 to 7.9) |
 
 - **21 model families were screened**, from logistic regression to gradient boosting, neural networks, and kernel methods. Penalized logistic regression won: with a few hundred converters to learn from, flexible tree models overfit until heavily regularized.
 - **Giving history is the signal.** The group EDA's 18 giving-history inputs did as well as any larger set. Solicitation history and Passport viewing added nothing once giving was known.
 - **Older training data, recency weighting, and the choice of tuning measure** did not measurably change results.
+- **The test years flattered the model.** Simulated officer contact concentrated conversion among selected donors in FY2022 to FY2024. Before the program the gain over the prior-year ranking is smaller (+2.7 points) but still clears the bar, which is the better estimate of what giving history adds.
 - **Never-major donors are the hard part.** Only the 5 year model clears the never-major bar (+2.2 points, 0.2 to 4.2).
+- **Major donor retention.** At PBS Utah's request, a second model ranks current major donors by risk of falling below $1,200 (ROC AUC 0.64 against 0.59 for ranking the lowest givers first). In this data, major donors who drop give up about as much each year (about $139,000) as new major donors give in their conversion year (about $136,000).
 - **The giving tier is not predictable** from giving history and is reported as an expected mix.
 - **Business value.** The model's list holds about 3 more next-year major donors a year than a ranking by prior-year giving. Even a perfect list of every converter would bring in about $96,000 a year in conversion-year giving, so the list improves how officers spend their time but cannot close a $2 million gap on its own.
 
-The notebook ends with a FY2026 working queue: 1,000 immediate-priority donors and 2,000 long-term nurture donors, each with probabilities and the main reasons they are on the list.
+The notebook ends with a FY2026 working queue (1,000 immediate-priority donors and 2,000 long-term nurture donors, each with probabilities and the main reasons they are on the list), an FY2026 risk list of current major donors with dollars at risk, and recommended tests for PBS Utah: test the retention ranking first, backtest the conversion model on its own records, log cultivation and stewardship contacts with a holdout, and save capacity ratings every year so they can be used for modeling later.
 
 ---
 
