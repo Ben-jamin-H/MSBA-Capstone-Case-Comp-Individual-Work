@@ -226,6 +226,7 @@ def snake(name):
     # "Constituent ID" -> "constituent_id"
     return re.sub(r"[^0-9a-z]+", "_", name.lower()).strip("_")
 
+# turn one text column into the type listed for it in TYPES
 def cast_expr(col, kind):
     c = pl.col(col)
     if kind == "date":
@@ -237,6 +238,7 @@ def cast_expr(col, kind):
     # booleans are stored as the text True / False; blanks stay null
     return pl.when(c.is_null()).then(None).otherwise(c == "True").alias(col)
 
+# read a CSV once, cast its columns, and save it as Parquet so later renders load quickly
 def build_cache(table):
     out = CACHE / f"{table}.parquet"
     if not out.exists():
@@ -275,6 +277,7 @@ def pp(x, d=2):
     # a difference between two rates, in percentage points
     return f"{100 * x:.{d}f}"
 
+# pieces of column names that read better spelled out in table headers
 HEADER_NAMES = {"t": "FY t", "fy": "FY", "pct_missing": "Missing", "top_share": "Top value share"}
 HEADER_WORDS = (("_fy_t_", "_FY t_"), ("_fy26_", "_FY2026_"), ("_fy25_", "_FY2025_"), ("_fy_", "_FY_"),
                 ("_pct_", "_share_"), ("_ci_", "_CI_"), ("_uofu_", "_UofU_"), ("_pbs_", "_PBS_"), ("_rfv_", "_RFV_"))
@@ -301,6 +304,7 @@ def show(df, pct_cols=(), pct_digits=1, caption=None):
     styled = out.to_pandas().style.format(thousands=",", precision=2, na_rep="").hide(axis="index")
     return styled.set_caption(caption) if caption else styled
 
+# one plot theme for every chart in the notebook
 _ = theme_set(theme_minimal() + theme(figure_size=(8, 4)))  # assign so the old theme is not printed
 ```
 
@@ -326,6 +330,7 @@ spec = [
     ("officer_portfolios", op, ["portfolio_id"]),
 ]
 
+# one row per table: its size, its key, and whether the key is unique
 inventory = pl.DataFrame([
     {
         "table": name,
@@ -333,6 +338,7 @@ inventory = pl.DataFrame([
         "columns": d.width,
         "key": " + ".join(key),
         "distinct_keys": d.select(key).n_unique(),
+        # rows minus distinct rows counts rows that repeat another row in every column
         "exact_duplicate_rows": d.height - d.n_unique(),
     }
     for name, d, key in spec
@@ -340,6 +346,8 @@ inventory = pl.DataFrame([
 
 show(inventory, caption="Tables in the release: rows, columns, and what one row represents")
 ```
+
+The next chunk tests the three keys that are not unique, to see whether the repeats are errors or have a simpler explanation.
 
 ```{python}
 #| label: key-checks
@@ -350,7 +358,9 @@ legacy_key = ta.select(
     fy=fiscal_year("gift_date"),
     household=pl.col("ta_account_id").str.replace(r"-\d{4}$", ""),
 )
+# share of legacy rows whose ID suffix matches the gift's fiscal year
 suffix_match = (legacy_key["suffix"] == legacy_key["fy"]).mean()
+# an account ID without its year suffix identifies a household
 legacy_households = legacy_key["household"].n_unique()
 legacy_accounts = ta["ta_account_id"].n_unique()
 
@@ -379,6 +389,7 @@ Next I checked whether each ID that points to another table finds a match there.
 ```{python}
 #| label: links
 
+# every constituent ID, used as the lookup list for the links to people
 ids = con["constituent_id"].implode()
 
 def link(name, s, target):
@@ -393,6 +404,7 @@ def link(name, s, target):
         "distinct_unmatched": s.filter(~hit).n_unique(),
     }
 
+# one row per ID column that should point to another table
 links = pl.DataFrame([
     link("unite_payments.donor_id to constituents", pay["donor_id"], ids),
     link("soft_credits recipient to constituents", sc["soft_credit_constituent_id"], ids),
@@ -410,6 +422,8 @@ links = pl.DataFrame([
 
 show(links, pct_cols=["pct_rows_matched"], caption="How well each ID column links to the table it points to")
 ```
+
+This chunk looks closer at the links that do not fully match: the placeholder IDs, the organization records, the unlinked legacy rows, and the spouse links.
 
 ```{python}
 #| label: link-details
@@ -460,6 +474,7 @@ id_types = (
 nd_count = id_types.filter(pl.col("prefix") == "SYN-ND")["constituents"][0]
 nd_in_pay = pay.filter(pl.col("donor_id").str.starts_with("SYN-ND")).height
 
+# only the organization payments are small enough to show in full
 show(org_pay, caption="Payments made by the two organization records")
 ```
 
@@ -481,6 +496,7 @@ The tables cover very different spans of time. The plot below counts distinct li
 #| label: coverage
 #| fig-height: 4
 
+# rows and distinct people per fiscal year in one table, leaving out placeholder IDs
 def per_fy(df, fy_expr, id_col, name):
     return (
         df.filter(pl.col(id_col).is_not_null() & ~pl.col(id_col).str.starts_with("SYN-"))
@@ -489,6 +505,7 @@ def per_fy(df, fy_expr, id_col, name):
         .with_columns(table=pl.lit(name), fy=pl.col("fy").cast(pl.Int32))
     )
 
+# stack the yearly counts for every table that records a person and a year
 coverage = pl.concat([
     per_fy(ta, fiscal_year("gift_date"), "constituent_id_1", "Legacy payments"),
     per_fy(pay, fiscal_year("credit_date"), "donor_id", "Unite payments"),
@@ -498,6 +515,7 @@ coverage = pl.concat([
     per_fy(cu, pl.col("fiscal_year"), "synthetic_id", "Cultivation"),
 ])
 
+# first and last fiscal year covered by each table
 span = (
     coverage.group_by("table")
     .agg(first_fy=pl.col("fy").min(), last_fy=pl.col("fy").max(), fiscal_years=pl.len())
@@ -509,11 +527,13 @@ legacy_fy = coverage.filter(pl.col("table") == "Legacy payments").sort("fy")
 legacy_pre99_max = legacy_fy.filter(pl.col("fy") < 1999)["rows"].max()
 legacy_99 = legacy_fy.filter(pl.col("fy") == 1999)
 legacy_20 = legacy_fy.filter(pl.col("fy") == 2020)
+# Unite counts on each side of the system switch and in the influx year
 unite_21 = coverage.filter((pl.col("table") == "Unite payments") & (pl.col("fy") == 2021))
 unite_26 = coverage.filter((pl.col("table") == "Unite payments") & (pl.col("fy") == 2026))
 unite_25 = coverage.filter((pl.col("table") == "Unite payments") & (pl.col("fy") == 2025))
 
 (
+    # one line per table from FY1996 on, with the system switch marked
     ggplot(coverage.filter(pl.col("fy") >= 1996).to_pandas(), aes("fy", "people", color="table"))
     + geom_line()
     + geom_point(size=1)
@@ -524,6 +544,8 @@ unite_25 = coverage.filter((pl.col("table") == "Unite payments") & (pl.col("fy")
            subtitle="Dashed line marks the switch from legacy to Unite (FY2020 to FY2021)")
 )
 ```
+
+The table gives the first and last fiscal year each table covers, which is the span the chart above draws.
 
 ```{python}
 #| label: coverage-span
@@ -550,6 +572,7 @@ The cleaning rules below therefore look only at the content of each row. A row i
 ```{python}
 #| label: copy-rules
 
+# lookup lists for the two link checks
 constituent_ids = con["constituent_id"].implode()
 campaign_codes = cc["marketing_code"].implode()
 
@@ -591,6 +614,7 @@ legacy_twinned = legacy_unmatched.join(
     legacy_linked.select(legacy_match_on).unique(), on=legacy_match_on, how="semi", nulls_equal=True
 )
 
+# rows failing each check, how many have a valid twin, and their dollars
 def check_summary(table, flags, df, row_id, amt):
     return (
         flags.join(df.select(row_id, amt), on=row_id)
@@ -600,6 +624,7 @@ def check_summary(table, flags, df, row_id, amt):
         .select("table", "check", "rows_failing", "with_valid_twin", "amount")
     )
 
+# one summary across the three tables that hold copy rows
 copy_checks = pl.concat([
     check_summary("unite_payments", pay_flags, pay, "payment_id", "payment_amount"),
     pl.DataFrame({"table": ["soft_credits"], "check": ["exact duplicate row"], "rows_failing": [sc_dup_extra],
@@ -631,6 +656,7 @@ Every row that fails a check has an otherwise identical valid row (`{python} "no
 ```{python}
 #| label: copy-label-check
 
+# compare the rows the content rules removed with the rows whose ID carries a copy label
 def label_check(table, all_ids, removed_ids, prefix):
     labeled = all_ids.filter(all_ids.str.starts_with(prefix))
     return {
@@ -648,6 +674,7 @@ label_agreement = pl.DataFrame([
     label_check("soft_credits", sc_dedup["credit_id"], sc_copy_ids, "SYN-DEF-"),
     label_check("team_approach_legacy_payments", ta["ta_account_id"], legacy_twinned["ta_account_id"], "SYN-UNMATCHED"),
 ])
+# zero means the rules and the labels agree on every row
 label_mismatches = label_agreement.select(pl.col("labeled_but_kept") + pl.col("removed_but_unlabeled")).to_series().sum()
 
 show(label_agreement, caption="Agreement between the content-based copy rules and the copy labels")
@@ -665,11 +692,13 @@ The README says that "some legacy rows link to no constituent, as in the real da
 #| label: unmatched-evidence
 
 # the number at the end of each SYN-UNMATCHED account ID versus the number in its own source code
+# pull the trailing number out of an ID or code
 id_num = lambda c: pl.col(c).str.extract(r"(\d+)$").cast(pl.Int64)
 id_from_source = legacy_unmatched.select((id_num("ta_account_id") == id_num("source_code")).mean()).item()
 
 # every unmatched source code belongs to exactly one linked row
 unmatched_src_distinct = legacy_unmatched["source_code"].n_unique()
+# unmatched copies as a share of linked gifts
 copy_rate = unmatched_src_distinct / legacy_linked.height
 
 # if the copies are a random sample, the copy rate should be flat across amounts, years, and spouse rows
@@ -678,6 +707,7 @@ linked_flag = legacy_linked.with_columns(
     fy=fiscal_year("gift_date"),
 )
 
+# copy rate within each level of one grouping
 def copy_rate_by(label, expr):
     return (
         linked_flag.group_by(level=expr)
@@ -693,9 +723,11 @@ copy_check = pl.concat([
     copy_rate_by("lists a spouse", pl.col("constituent_id_2").is_not_null()),
     copy_rate_by("fiscal year 2015 to 2020", pl.when(pl.col("fy") >= 2015).then(pl.col("fy"))),
 ]).filter(pl.col("level").is_not_null())
+# the range of copy rates across every grouping and level
 copy_lo = copy_check["pct_copied"].min()
 copy_hi = copy_check["pct_copied"].max()
 
+# dollars in linked gifts and in the unmatched copies
 linked_total = legacy_linked["payment_amount"].sum()
 unmatched_total = legacy_unmatched["payment_amount"].sum()
 
@@ -715,6 +747,7 @@ Because the unmatched rows are copies, they are removed from both individual his
 
 # cleaned versions used in the rest of the notebook, built from the content rules above
 pay_clean = pay.filter(~pl.col("payment_id").is_in(pay_copy_ids.implode()))
+# soft credits start from the deduplicated table, then lose the rows the content checks flagged
 sc_clean = sc_dedup.filter(~pl.col("credit_id").is_in(sc_copy_ids.implode()))
 ta_clean = legacy_linked          # unmatched legacy rows are copies, so only linked gifts remain
 ```
@@ -729,10 +762,12 @@ Next I profiled every column in every table: the share missing or blank, the num
 #| label: profile
 # share missing, number of distinct values, and most common value for every column in every table
 
+# one row per column: share blank, distinct values, and the most common value
 def profile(name, d):
     out = []
     for c in d.columns:
         s = d[c]
+        # count empty text the same as a missing value
         blank = s.is_null() | (s.cast(pl.String) == "")
         vals = s.filter(~blank).cast(pl.String)
         top = vals.value_counts(sort=True).head(1)
@@ -746,11 +781,13 @@ def profile(name, d):
         })
     return out
 
+# profile every column in every table, then label it blank, single value, or varies
 col_profile = pl.DataFrame([row for name, d in tables.items() for row in profile(name, d)]).with_columns(
     status=pl.when(pl.col("pct_missing") == 1).then(pl.lit("blank"))
     .when(pl.col("distinct") == 1).then(pl.lit("single value"))
     .otherwise(pl.lit("varies"))
 )
+# counts quoted in the text below
 status_counts = col_profile.group_by("status").len()
 n_cols = col_profile.height
 n_blank = status_counts.filter(pl.col("status") == "blank")["len"][0]
@@ -775,6 +812,7 @@ Some columns that do vary only repeat information found in another column.
 ```{python}
 #| label: redundant
 
+# each candidate column against the column it seems to repeat, as the share of rows that agree
 redundant = pl.DataFrame([
     {"table": "constituents_w_memberships", "column": "constituent_type",
      "same_as": "primary_constituent_type",
@@ -811,13 +849,16 @@ The opportunity ID also turned out to be less useful than expected. The cleaned 
 #| label: tender-legacy
 # share of payments with the 'Legacy' tender type, split three ways to look for any pattern
 
+# people with any gift in the legacy system
 legacy_donors = ta_clean.select(donor_id=pl.col("constituent_id_1")).unique()
+# flag each payment by year, by Legacy tender type, and by whether the donor has legacy history
 tender = pay_clean.with_columns(
     fy=fiscal_year("credit_date"),
     is_legacy_tender=pl.col("tender_type") == "Legacy",
     has_ta_history=pl.col("donor_id").is_in(legacy_donors["donor_id"].implode()),
 )
 
+# share of payments with the Legacy tender type within each level of one grouping
 def legacy_share(by):
     return (
         tender.group_by(by)
@@ -828,6 +869,7 @@ def legacy_share(by):
     )
 
 tender_check = pl.concat([legacy_share("fy"), legacy_share("pledge_gift_type"), legacy_share("has_ta_history")])
+# a narrow range means the value does not follow any of the three groupings
 tender_lo = tender_check["pct_legacy_tender"].min()
 tender_hi = tender_check["pct_legacy_tender"].max()
 
@@ -846,6 +888,7 @@ Putting the profile and the redundancy checks together gives the list of columns
 # single value columns that still carry meaning are kept on purpose
 keep_anyway = {("officer_portfolios", "capacity"), ("cultivation", "selected")}
 
+# blank and single-value columns, redundant columns, and the undocumented tender type
 drop_list = pl.concat([
     col_profile.filter(pl.col("status") != "varies")
     .filter(~pl.concat_str("table", pl.lit("|"), "column").is_in([f"{t}|{c}" for t, c in keep_anyway]))
@@ -855,6 +898,7 @@ drop_list = pl.concat([
                   "reason": ["'Legacy' value is undocumented and shows no pattern"]}),
 ]).unique(subset=["table", "column"], keep="first", maintain_order=True).sort("table", "column")
 
+# count of dropped columns per table, for the summary table
 drop_by_table = drop_list.group_by("table").agg(columns_dropped=pl.len()).sort("columns_dropped", descending=True)
 
 show(drop_by_table, caption="Columns dropped, by table")
@@ -892,6 +936,7 @@ The target is defined on a person's total giving in a fiscal year, so the main a
 ```{python}
 #| label: panel
 
+# the two organization records whose payments reach people through soft credits
 ORG_IDS = ["SYN-ORG-DAF", "SYN-ORG-SOFT"]
 
 # Unite payments made by individuals, summed by person and fiscal year
@@ -923,6 +968,7 @@ def legacy_py(rows):
         )
     )
 
+# one row per person and fiscal year, adding up all three gift sources
 def build_panel(legacy_rows):
     return (
         pl.concat([unite_py, soft_py, legacy_py(legacy_rows)], how="diagonal")
@@ -932,9 +978,11 @@ def build_panel(legacy_rows):
         .sort("constituent_id", "fy")
     )
 
+# option A credits each legacy gift to the first listed person; option D drops legacy gifts that list a spouse
 panel = build_panel(ta_clean)                                                # option A
 panel_d = build_panel(ta_clean.filter(pl.col("constituent_id_2").is_null()))  # option D
 
+# tier floors from the problem statement
 TIERS = [1200, 2000, 5000, 10000, 15000]
 TIER_LABELS = ["under $1,200", "$1,200", "$2,000", "$5,000", "$10,000", "$15,000+"]
 
@@ -945,6 +993,7 @@ def tier(col="total"):
 panel = panel.with_columns(tier=tier(), major=pl.col("total") >= 1200)
 panel_d = panel_d.with_columns(tier=tier(), major=pl.col("total") >= 1200)
 
+# checks quoted in the text: people in the panel and rows with no positive giving
 panel_people = panel["constituent_id"].n_unique()
 panel_nonpositive = panel.filter(pl.col("total") <= 0).height
 
@@ -960,6 +1009,7 @@ Excluding organization payments from individual giving only works if the soft cr
 ```{python}
 #| label: soft-vs-org
 
+# organization payments and soft credits per fiscal year, side by side
 org_fy = (
     pay_clean.filter(pl.col("donor_id").is_in(ORG_IDS))
     .group_by(fy=fiscal_year("credit_date"))
@@ -994,6 +1044,7 @@ Legacy and Unite are separate systems, so I checked whether individual donors ca
 #| label: continuity
 #| fig-height: 3.5
 
+# one row per person and year with any giving
 donor_years = panel.select("constituent_id", "fy").unique()
 
 def retention(fy):
@@ -1002,9 +1053,11 @@ def retention(fy):
     next_year = donor_years.filter(pl.col("fy") == fy + 1)
     return this_year.join(next_year, on="constituent_id", how="semi").height / this_year.height
 
+# retention for every year from FY2000 to FY2025
 retention_df = pl.DataFrame({"fy": list(range(2000, 2026))}).with_columns(
     retention=pl.col("fy").map_elements(retention, return_dtype=pl.Float64)
 )
+# the years on either side of the system switch, quoted in the text
 ret_19 = retention_df.filter(pl.col("fy") == 2019)["retention"][0]
 ret_20 = retention_df.filter(pl.col("fy") == 2020)["retention"][0]
 ret_21 = retention_df.filter(pl.col("fy") == 2021)["retention"][0]
@@ -1016,12 +1069,14 @@ fy21_with_history = (
     .select((pl.col("first_fy") < 2021).mean()).item()
 )
 new_donors = first_fy.group_by(fy=pl.col("first_fy")).agg(new_donors=pl.len()).sort("fy")
+# new donors around the switch and in the influx year
 new_20 = new_donors.filter(pl.col("fy") == 2020)["new_donors"][0]
 new_21 = new_donors.filter(pl.col("fy") == 2021)["new_donors"][0]
 new_25 = new_donors.filter(pl.col("fy") == 2025)["new_donors"][0]
 new_26 = new_donors.filter(pl.col("fy") == 2026)["new_donors"][0]
 
 (
+    # line chart of retention with the system switch marked
     ggplot(retention_df.to_pandas(), aes("fy", "retention"))
     + geom_line()
     + geom_point(size=1.5)
@@ -1059,27 +1114,33 @@ concentration = (
     .sort("fy")
 )
 
+# pool FY2021 to FY2026 for the headline shares
 recent = concentration.filter(pl.col("fy") >= 2021)
 pooled_recent = recent.select(
     donors=pl.col("major_donors").sum() / pl.col("donors").sum(),
     revenue=pl.col("major_revenue").sum() / pl.col("revenue").sum(),
 ).row(0, named=True)
+# the ten legacy years before the switch, for comparison
 legacy_era = concentration.filter(pl.col("fy").is_between(2011, 2020))
 
 show(concentration.filter(pl.col("fy") >= 2011),
      pct_cols=["pct_donors_major", "pct_revenue_major"], pct_digits=2, caption="Major donors as a share of donors and of revenue by fiscal year")
 ```
 
+The chart below plots the same two shares over time, with the problem statement's figures drawn as dashed lines.
+
 ```{python}
 #| label: concentration-plot
 #| fig-height: 3.5
 # major donor share of donors and of revenue over time, against the problem statement's 1% and 19%
 
+# long format so donors and revenue can share one faceted chart
 conc_long = (
     concentration.select("fy", pl.col("pct_donors_major").alias("Share of donors"),
                          pl.col("pct_revenue_major").alias("Share of revenue"))
     .unpivot(index="fy", variable_name="measure", value_name="share")
 )
+# the problem statement's figures, drawn as reference lines
 claims = pl.DataFrame({"measure": ["Share of donors", "Share of revenue"], "claim": [0.01, 0.19]})
 
 (
@@ -1104,6 +1165,7 @@ To make sure this was not caused by my definition, I tried several alternatives 
 
 recent_panel = panel.filter(pl.col("fy") >= 2021)
 
+# share of person-years and of revenue at or above a giving threshold
 def pooled_share(df, threshold):
     flag = pl.col("total") >= threshold
     return df.select(
@@ -1115,12 +1177,14 @@ def pooled_share(df, threshold):
 pairs = con.filter(pl.col("spouse_constituent_id").is_not_null()).select(
     "constituent_id", household=pl.min_horizontal("constituent_id", "spouse_constituent_id")
 )
+# add each couple's giving together under the lower of their two IDs
 household_panel = (
     recent_panel.join(pairs, on="constituent_id", how="left")
     .with_columns(household=pl.coalesce("household", "constituent_id"))
     .group_by("household", "fy").agg(total=pl.col("total").sum())
 )
 
+# the main definition against three alternatives
 alt_defs = pl.DataFrame([
     {"definition": "Individual, $1,200 (main definition)", **pooled_share(recent_panel, 1200)},
     {"definition": "Individual, $1,000 (Broadcaster floor)", **pooled_share(recent_panel, 1000)},
@@ -1142,6 +1206,7 @@ Before measuring conversion, it helps to see what annual giving looks like aroun
 # histogram of annual giving per person on a log scale, with the tier floors marked
 
 (
+    # square-root counts keep the rare large gifts visible next to the common small ones
     ggplot(recent_panel.to_pandas(), aes("total"))
     + geom_histogram(bins=80, fill="steelblue")
     + geom_vline(xintercept=TIERS, linetype="dashed", color="firebrick", size=0.4)
@@ -1153,14 +1218,18 @@ Before measuring conversion, it helps to see what annual giving looks like aroun
 )
 ```
 
+To read the gap around $1,200 more precisely, the next table counts person-years in narrow bands around each tier floor.
+
 ```{python}
 #| label: threshold-detail
 # person-years in narrow bands around each tier floor, including exact tier amounts
 
+# band edges; the .01 edges isolate the exact tier amounts
 edges = [0, 250, 500, 750, 1000, 1200, 1200.01, 1500, 2000, 2000.01, 5000, 5000.01, 10000, 10000.01, 15000]
 labels = ["under $250", "$250 to $499", "$500 to $749", "$750 to $999", "$1,000 to $1,199", "exactly $1,200",
           "$1,200.01 to $1,499", "$1,500 to $1,999", "exactly $2,000", "$2,000.01 to $4,999", "exactly $5,000",
           "$5,000.01 to $9,999", "exactly $10,000", "$10,000.01 to $14,999", "$15,000 and up"]
+# count person-years in each band, keeping empty bands in their place
 giving_bands = (
     recent_panel.with_columns(band=pl.col("total").cut(edges[1:], labels=labels, left_closed=True))
     .group_by("band").agg(person_years=pl.len())
@@ -1169,6 +1238,7 @@ giving_bands = (
     .sort("order").drop("order").select("band", "person_years")
 )
 
+# facts about the gap below $1,200 and the exact tier amounts, quoted in the text
 recent_majors = recent_panel.filter(pl.col("major"))
 exact_tier = recent_majors.filter(pl.col("total").is_in(TIERS)).height
 nonmajor_max = recent_panel.filter(~pl.col("major"))["total"].max()
@@ -1208,6 +1278,7 @@ tier_counts = (
     .sort("fy")
     .select("fy", *[t for t in TIER_LABELS[1:]])
 )
+# totals across all years, for the tiers above $2,000
 tier_totals = recent_panel.filter(pl.col("major")).group_by("tier").agg(person_years=pl.len())
 tier_n = {str(r["tier"]): r["person_years"] for r in tier_totals.iter_rows(named=True)}
 top_tiers = tier_n.get("$5,000", 0) + tier_n.get("$10,000", 0) + tier_n.get("$15,000+", 0)
@@ -1224,11 +1295,13 @@ The last check compares the main panel, which credits spouse-shared legacy gifts
 ```{python}
 #| label: option-a-vs-d
 
+# major donors per year under each way of crediting shared legacy gifts
 majors_a = panel.filter(pl.col("major")).group_by("fy").agg(majors_a=pl.len())
 majors_d = panel_d.filter(pl.col("major")).group_by("fy").agg(majors_d=pl.len())
 a_vs_d = majors_a.join(majors_d, on="fy", how="full", coalesce=True).fill_null(0).with_columns(
     difference=pl.col("majors_a") - pl.col("majors_d")
 )
+# only the years where the two options disagree
 years_differ = a_vs_d.filter(pl.col("difference") != 0).sort("fy")
 max_diff = a_vs_d["difference"].abs().max()
 
@@ -1270,13 +1343,16 @@ A cohort can only be scored if all of its outcome years are in the data, so the 
 ```{python}
 #| label: cohorts
 
+# the last fiscal year in the data limits which cohorts have a full outcome window
 LAST_FY = int(panel["fy"].max())
 WINDOWS = {1: "12 months", 3: "within 3 years", 5: "within 5 years"}
 
 def cohort(panel_df, t, window):
     # eligible donors at the end of FY t, with their prior-year total and outcome
     majors = panel_df.filter(pl.col("major")).select("constituent_id", "fy")
+    # people who were major in any year before t
     former = majors.filter(pl.col("fy") < t)["constituent_id"].unique().implode()
+    # people who are major in any year from t + 1 to t + window
     converted = majors.filter(pl.col("fy").is_between(t + 1, t + window))["constituent_id"].unique().implode()
     return (
         panel_df.filter((pl.col("fy") == t) & ~pl.col("major"))
@@ -1289,12 +1365,14 @@ def cohort(panel_df, t, window):
         )
     )
 
+# every cohort from FY1999 whose outcome window ends by the last fiscal year
 def build_cohorts(panel_df):
     return pl.concat([
         cohort(panel_df, t, w) for w in WINDOWS for t in range(1999, LAST_FY - w + 1)
     ])
 
 cohorts = build_cohorts(panel)
+# label each cohort's era and whether the donor was ever major before
 cohorts = cohorts.with_columns(
     era=pl.when(pl.col("t") >= 2021).then(pl.lit("FY2021 on")).otherwise(pl.lit("FY1999 to FY2020")),
     group=pl.when(pl.col("former_major")).then(pl.lit("former major")).otherwise(pl.lit("never major")),
@@ -1303,11 +1381,14 @@ cohorts = cohorts.with_columns(
 
 ### Conversion Base Rates
 
+The chunk below computes the conversion rate for every cohort and outcome window and plots it over time.
+
 ```{python}
 #| label: base-rates
 #| fig-height: 3.5
 # conversion rate for each cohort and outcome window
 
+# eligible donors, converters, and the conversion rate for each window and cohort
 rates_by_cohort = (
     cohorts.group_by("window", "t")
     .agg(eligible=pl.len(), converters=pl.col("converted").sum())
@@ -1317,6 +1398,7 @@ rates_by_cohort = (
 )
 
 (
+    # one line per outcome window, with the system switch marked
     ggplot(rates_by_cohort.to_pandas(), aes("t", "rate", color="outcome"))
     + geom_line()
     + geom_point(size=1.2)
@@ -1327,10 +1409,13 @@ rates_by_cohort = (
 )
 ```
 
+Pooling the cohorts gives steadier rates, split by era and by whether a donor was ever a major donor before.
+
 ```{python}
 #| label: pooled-rates
 # conversion pooled across cohorts, by era and by never-major versus former-major donors
 
+# converters over eligible donors, pooled across the cohorts in each group
 def pooled(df, by):
     return (
         df.group_by(by)
@@ -1338,6 +1423,7 @@ def pooled(df, by):
         .with_columns(rate=pl.col("converters") / pl.col("eligible"))
     )
 
+# rates for all eligible donors, then split by former-major and never-major donors
 pooled_rates = (
     pl.concat([
         pooled(cohorts, ["window", "era"]).with_columns(group=pl.lit("all eligible")),
@@ -1348,6 +1434,7 @@ pooled_rates = (
     .select("outcome", "era", "group", "eligible", "converters", "rate")
 )
 
+# look up one pooled rate for the numbers quoted in the text
 def rate_of(window, era, group):
     row = pooled_rates.filter((pl.col("outcome") == WINDOWS[window]) & (pl.col("era") == era) & (pl.col("group") == group))
     return row.row(0, named=True)
@@ -1358,6 +1445,7 @@ r12_former = rate_of(1, "FY2021 on", "former major")
 r3 = rate_of(3, "FY2021 on", "all eligible")
 r5 = rate_of(5, "FY2021 on", "all eligible")
 r12_legacy = rate_of(1, "FY1999 to FY2020", "all eligible")
+# the 12 month rate by cohort, for the range quoted in the text
 rates_12_all = rates_by_cohort.filter(pl.col("window") == 1)
 recent_12 = rates_12_all.filter(pl.col("t") >= 2021)
 
@@ -1381,10 +1469,12 @@ The eligible population only includes people who gave in FY t. If many new major
 # where each year's new major donors came from: gave last year, lapsed donor, or first gift
 
 def major_sources(fy):
+    # major donors this year and last year, people who gave last year, and anyone who gave before
     majors_now = panel.filter((pl.col("fy") == fy) & pl.col("major"))["constituent_id"]
     majors_before = panel.filter((pl.col("fy") == fy - 1) & pl.col("major"))["constituent_id"]
     gave_last_year = panel.filter(pl.col("fy") == fy - 1)["constituent_id"]
     gave_ever_before = panel.filter(pl.col("fy") < fy)["constituent_id"].unique()
+    # new major donors were not major the year before
     new = majors_now.filter(~majors_now.is_in(majors_before.implode()))
     return {
         "fy": fy,
@@ -1396,6 +1486,7 @@ def major_sources(fy):
     }
 
 sources = pl.DataFrame([major_sources(fy) for fy in range(2017, LAST_FY + 1)])
+# totals over FY2022 to FY2026, quoted in the text
 src_recent = sources.filter(pl.col("fy") >= 2022).select(pl.exclude("fy").sum()).row(0, named=True)
 
 show(sources, caption="Where each year's new major donors came from")
@@ -1404,6 +1495,8 @@ show(sources, caption="Where each year's new major donors came from")
 From FY2022 to FY2026 there were `{python} n(src_recent["new_majors"])` new major donors. `{python} n(src_recent["gave_last_year"])` of them (`{python} pct(src_recent["gave_last_year"] / src_recent["new_majors"])`) gave in the year before, so they were in the eligible population. Another `{python} n(src_recent["lapsed_donor"])` were lapsed donors who skipped the prior year, and only `{python} n(src_recent["first_gift"])` became major donors with their first gift. The eligibility rule therefore covers about nine in ten new major donors. The other tenth cannot appear on any list built from the eligible population, which is a small but real limit on how many of each year's new major donors the model can reach. Each year there are also `{python} n(sources.filter(pl.col("fy") >= 2022)["repeat_majors"].mean())` repeat major donors on average, who are outside this project's population because they are already major.
 
 ### Tier Reached at Conversion
+
+The next table shows which tier the 12 month converters reached in their conversion year.
 
 ```{python}
 #| label: conversion-tiers
@@ -1417,6 +1510,7 @@ conv_tiers = (
     .with_columns(share=pl.col("converters") / pl.col("converters").sum())
     .sort("tier")
 )
+# converters reaching $5,000 or more, quoted in the text
 tier_conv = {str(r["tier"]): r["converters"] for r in conv_tiers.iter_rows(named=True)}
 conv_top = sum(v for k, v in tier_conv.items() if k in ("$5,000", "$10,000", "$15,000+"))
 
@@ -1433,6 +1527,7 @@ The problem statement sets a target of at least 25% of converters in the top 10%
 #| label: prior-giving-bands
 # 12 month conversion by band of prior-year giving, FY2021 to FY2025 cohorts
 
+# bands chosen so each holds a meaningful number of donors
 BAND_LABELS = ["$60 or less", "$61 to $120", "$121 to $240", "$241 to $500", "$501 to $750", "over $750"]
 bands_12 = (
     cohorts.filter((pl.col("window") == 1) & (pl.col("t") >= 2021))
@@ -1444,10 +1539,13 @@ bands_12 = (
                   share_of_converters=pl.col("converters") / pl.col("converters").sum())
     .sort("prior_band")
 )
+# the band just below the line, quoted in the text
 top_band = bands_12.filter(pl.col("prior_band") == "$501 to $750").row(0, named=True)
 
 show(bands_12, pct_cols=["rate", "share_of_converters"], pct_digits=2, caption="12 month conversion by band of prior-year giving")
 ```
+
+The chunk below ranks each cohort by prior-year giving and measures recall at two list sizes. Ties at the cutoff are split evenly, so the result does not depend on row order.
 
 ```{python}
 #| label: simple-ranking
@@ -1455,12 +1553,15 @@ show(bands_12, pct_cols=["rate", "share_of_converters"], pct_digits=2, caption="
 def ranked_recall(df, k):
     # expected recall when ranking by prior_total, with random order inside ties at the cutoff
     df = df.sort("prior_total", descending=True)
+    # the giving amount at the last place on the list
     cut = df["prior_total"][k - 1]
     above = df.filter(pl.col("prior_total") > cut)
     tied = df.filter(pl.col("prior_total") == cut)
+    # donors above the cutoff all make the list; tied donors share the remaining places
     expected = above["converted"].sum() + tied["converted"].sum() * (k - above.height) / tied.height
     return expected / df["converted"].sum()
 
+# recall at the top 10% and at 1,000 for every cohort and outcome window
 recall_rows = []
 for (w, t), d in cohorts.filter(pl.col("t") >= 2021).group_by("window", "t"):
     never = d.filter(~pl.col("former_major"))
@@ -1471,6 +1572,7 @@ for (w, t), d in cohorts.filter(pl.col("t") >= 2021).group_by("window", "t"):
         "never_major_recall_top_10pct": ranked_recall(never, round(never.height * 0.10)),
     })
 simple_recall = pl.DataFrame(recall_rows).sort("outcome", "cohort")
+# one table per outcome window, for the ranges quoted in the text
 rec12 = simple_recall.filter(pl.col("outcome") == "12 months")
 rec3 = simple_recall.filter(pl.col("outcome") == "within 3 years")
 rec5 = simple_recall.filter(pl.col("outcome") == "within 5 years")
@@ -1490,10 +1592,13 @@ These points are carried into the revisions section at the end of the notebook.
 
 ### Number of Backtest Cohorts
 
+The table counts how many backtest cohorts each outcome window allows, with and without the tables that start in FY2021.
+
 ```{python}
 #| label: cohort-counts
 # number of cohorts available for each outcome window, with and without solicitation and Passport data
 
+# giving history starts in FY1999; solicitation and Passport data start in FY2021
 cohort_counts = pl.DataFrame([
     {
         "outcome": WINDOWS[w],
@@ -1510,6 +1615,8 @@ With giving history alone there are plenty of cohorts for every window. Once sol
 
 ### Option D Check on Conversion
 
+This check rebuilds the cohorts from the option D panel and compares converters and eligible donors with option A.
+
 ```{python}
 #| label: option-d-conversion
 # rebuild the cohorts from the option D panel and compare counts with option A
@@ -1518,7 +1625,9 @@ cohorts_d = build_cohorts(panel_d)
 rates_a = cohorts.group_by("window", "t").agg(eligible_a=pl.len(), converters_a=pl.col("converted").sum())
 rates_d = cohorts_d.group_by("window", "t").agg(eligible_d=pl.len(), converters_d=pl.col("converted").sum())
 ad = rates_a.join(rates_d, on=["window", "t"])
+# the largest difference in converters between the two options, in any cohort
 conv_diff_max = ad.select((pl.col("converters_a") - pl.col("converters_d")).abs().max()).item()
+# the same difference for FY2021 on, adding any change in the eligible count
 conv_diff_recent = ad.filter(pl.col("t") >= 2021).select(
     (pl.col("converters_a") - pl.col("converters_d")).abs().max() + (pl.col("eligible_a") - pl.col("eligible_d")).abs().max()
 ).item()
@@ -1539,6 +1648,8 @@ Dropping spouse-shared legacy gifts changes the number of converters in any coho
 This section looks at which parts of a donor's giving history come before a conversion, and builds the recency, frequency, and value (RFV) baseline promised in the problem statement. Every feature is measured at the end of FY t using only gifts made through FY t, so nothing here uses information from the outcome year. The analysis uses the five Unite-era cohorts (FY2021 to FY2025) and the 12 month outcome, and reports rates for all eligible donors and for never-major donors separately.
 
 ### Features at the Prediction Date
+
+The next chunk builds a feature table for each cohort, using only information dated on or before June 30 of FY t.
 
 ```{python}
 #| label: features
@@ -1563,20 +1674,24 @@ gift_labels = (
         recurring_payments=(pl.col("pledge_gift_type") == "Recurring").sum(),
     )
 )
+# first fiscal year each person gave, for tenure
 first_gift_fy = panel.group_by("constituent_id").agg(first_fy=pl.col("fy").min())
 
 def features(t):
     # one row per eligible donor at the end of FY t, using only data through FY t
+    # June 30 is the last day of FY t, so nothing after it can enter a feature
     end = dt.date(t, 6, 30)
     eligible = cohorts.filter((pl.col("t") == t) & (pl.col("window") == 1)).select(
         "constituent_id", "t", "prior_total", "former_major", "converted"
     )
+    # giving in FY t, giving in FY t-1, and the giving history up to FY t
     this_year = panel.filter(pl.col("fy") == t).select("constituent_id", "recurring_amt", "soft_amt")
     last_year = panel.filter(pl.col("fy") == t - 1).select("constituent_id", prev_total=pl.col("total"))
     history = panel.filter(pl.col("fy") <= t).group_by("constituent_id").agg(
         years_last5=pl.col("fy").filter(pl.col("fy") >= t - 4).n_unique(),
         soft_before=(pl.col("soft_amt").filter(pl.col("fy") < t) > 0).any(),
     )
+    # date of the most recent gift on or before June 30
     last_gift = gifts.filter(pl.col("date") <= end).group_by("constituent_id").agg(last_gift=pl.col("date").max())
     return (
         eligible.join(this_year, on="constituent_id", how="left")
@@ -1586,9 +1701,11 @@ def features(t):
         .join(first_gift_fy, on="constituent_id", how="left")
         .join(gift_labels.filter(pl.col("fy") == t).drop("fy"), on="constituent_id", how="left")
         .with_columns(
+            # days from the last gift to June 30
             recency_days=(pl.lit(end) - pl.col("last_gift")).dt.total_days(),
             tenure_years=pl.col("t") - pl.col("first_fy") + 1,
             prev_total=pl.col("prev_total").fill_null(0),
+            # average recurring payment, left empty for donors who are not sustainers
             monthly_amount=pl.when(pl.col("recurring_payments") > 0)
             .then(pl.col("recurring_amt") / pl.col("recurring_payments")),
             upgrade_gift=pl.col("upgrade_gift").fill_null(False),
@@ -1597,7 +1714,9 @@ def features(t):
         )
     )
 
+# one feature row per eligible donor for the FY2021 to FY2025 cohorts
 feat = pl.concat([features(t) for t in range(2021, LAST_FY)])
+# the base rates that lift is measured against
 base_all = feat["converted"].mean()
 base_never = feat.filter(~pl.col("former_major"))["converted"].mean()
 ```
@@ -1609,6 +1728,7 @@ The table and plot below show the 12 month conversion rate for each level of sev
 ```{python}
 #| label: feature-signals
 
+# describe how FY t giving compares with FY t-1
 def change_label():
     return (
         pl.when(pl.col("prev_total") == 0).then(pl.lit("no gift last year"))
@@ -1617,6 +1737,7 @@ def change_label():
         .otherwise(pl.lit("gave the same"))
     )
 
+# each feature and the levels it is grouped into
 signal_specs = [
     ("Years given, last 5", pl.col("years_last5").cast(pl.String) + pl.lit(" of 5")),
     ("Years since first gift", pl.col("tenure_years").cut([1, 3, 10], labels=["1", "2 to 3", "4 to 10", "over 10"])),
@@ -1632,6 +1753,7 @@ signal_specs = [
     ("Days since last gift", pl.col("recency_days").cut([30, 90, 180], labels=["30 or less", "31 to 90", "91 to 180", "over 180"])),
 ]
 
+# conversion rate and lift over the base rate for every level of every feature
 def signal_rates(df, base):
     out = []
     for name, expr in signal_specs:
@@ -1643,6 +1765,7 @@ def signal_rates(df, base):
         )
     return pl.concat(out)
 
+# all eligible donors, then never-major donors only
 sig_all = signal_rates(feat, base_all)
 sig_never = signal_rates(feat.filter(~pl.col("former_major")), base_never)
 signals = (
@@ -1651,6 +1774,7 @@ signals = (
     .sort("feature", "level")
 )
 
+# look up one rate or lift for the text
 def sig(feature, level, col="rate"):
     return signals.filter((pl.col("feature") == feature) & (pl.col("level") == level))[col][0]
 
@@ -1660,10 +1784,13 @@ sust_31_90 = feat.filter(pl.col("recency_days").is_between(31, 90))["recurring_a
 show(signals.with_columns(pl.col("lift", "never_lift").round(2)), pct_cols=["rate", "never_rate"], pct_digits=3, caption="12 month conversion rate and lift by feature level")
 ```
 
+The chart plots the lift for every feature level, for all eligible donors and for never-major donors.
+
 ```{python}
 #| label: lift-plot
 #| fig-height: 7
 
+# both donor groups in one long table so they share the chart
 lift_long = pl.concat([
     sig_all.select("feature", "level", "lift", group=pl.lit("All eligible")),
     sig_never.select("feature", "level", "lift", group=pl.lit("Never major")),
@@ -1673,6 +1800,7 @@ lift_long = pl.concat([
 )
 
 (
+    # one point per feature level, with lift of 1 (no better than average) marked
     ggplot(lift_long.to_pandas(), aes("lift", "label", color="group"))
     + geom_vline(xintercept=1, linetype="dashed", color="grey")
     + geom_point(size=2.5)
@@ -1703,22 +1831,26 @@ The rates above compare each feature level with the overall base rate, so part o
 #| label: signals-within-band
 # observed and expected converters for each feature level, holding prior-year giving roughly constant
 
+# three prior-year giving bands to hold giving roughly constant
 WB_LABELS = ["$240 or less", "$241 to $500", "over $500"]
 
 def within_band(df):
     df = df.with_columns(prior_band=pl.col("prior_total").cut([240, 500], labels=WB_LABELS))
+    # each donor's expected chance is the conversion rate of their giving band
     df = df.with_columns(band_rate=pl.col("converted").mean().over("prior_band"))
     out = []
     for name, expr in signal_specs:
         out.append(
             df.with_columns(level=expr.cast(pl.String)).group_by("level")
             .agg(eligible=pl.len(), converters=pl.col("converted").sum(), expected=pl.col("band_rate").sum())
+            # a ratio above 1 means the level converts more than its giving alone predicts
             .with_columns(feature=pl.lit(name), ratio=pl.col("converters") / pl.col("expected"))
         )
     return pl.concat(out)
 
 wb_all = within_band(feat)
 wb_never = within_band(feat.filter(~pl.col("former_major")))
+# join the never-major ratios and the raw lift so the two views sit side by side
 within_signals = (
     wb_all.join(wb_never.select("feature", "level", never_converters="converters", never_expected="expected", never_ratio="ratio"),
                 on=["feature", "level"], how="left")
@@ -1728,6 +1860,7 @@ within_signals = (
     .sort("feature", "level")
 )
 
+# look up one ratio for the text
 def wb(feature, level, col="ratio"):
     return within_signals.filter((pl.col("feature") == feature) & (pl.col("level") == level))[col][0]
 
@@ -1752,9 +1885,12 @@ Soft credits were tied closely to major giving in the panel section, so the timi
 ```{python}
 #| label: soft-timing
 
+# each 12 month converter and whether they had a soft credit before or during FY t
 converters_12 = feat.filter(pl.col("converted")).select("constituent_id", "t", soft_before_or_t=pl.col("soft_before") | pl.col("soft_this_year"), soft_t=pl.col("soft_this_year"))
+# whether they had a soft credit in the conversion year itself
 conversion_year_soft = panel.select("constituent_id", t=pl.col("fy") - 1, soft_conversion_year=pl.col("soft_amt") > 0)
 soft_timing = converters_12.join(conversion_year_soft, on=["constituent_id", "t"], how="left")
+# shares quoted in the text
 soft_in_t = soft_timing["soft_t"].mean()
 soft_in_conv = soft_timing["soft_conversion_year"].mean()
 soft_new_in_conv = (soft_timing["soft_conversion_year"] & ~soft_timing["soft_before_or_t"]).mean()
@@ -1784,12 +1920,14 @@ def quintile(col, descending=False):
     pct_rank = pl.col(col).rank("average", descending=descending) / pl.len()
     return (pct_rank * 5).ceil().clip(1, 5).cast(pl.Int32).over("t")
 
+# recency and value are quintiles within each cohort; frequency is years given out of the last 5
 scored = feat.with_columns(
     r_score=quintile("recency_days", descending=True),
     f_score=pl.col("years_last5").cast(pl.Int32),
     v_score=quintile("prior_total"),
 ).with_columns(rfv=pl.col("r_score") + pl.col("f_score") + pl.col("v_score"))
 
+# same tie rule as the simple ranking, so the two baselines are scored alike
 def top_k(df, col, k):
     # expected recall and precision in the top k by col, random order inside ties
     df = df.sort(col, descending=True)
@@ -1799,6 +1937,7 @@ def top_k(df, col, k):
     hits = above["converted"].sum() + tied["converted"].sum() * (k - above.height) / tied.height
     return hits / df["converted"].sum(), hits / k
 
+# both baselines, for all eligible and never-major donors, in every cohort
 baseline_rows = []
 for (t,), d in scored.group_by("t"):
     for group, dd in [("all eligible", d), ("never major", d.filter(~pl.col("former_major")))]:
@@ -1811,15 +1950,18 @@ for (t,), d in scored.group_by("t"):
                 "lift_top_1000": p1k / dd["converted"].mean(),
             })
 baselines = pl.DataFrame(baseline_rows)
+# average across cohorts for the summary table
 baseline_summary = (
     baselines.group_by("group", "baseline")
     .agg(pl.col("recall_top_10pct", "recall_top_1000", "precision_top_1000", "lift_top_1000").mean())
     .sort("group", "baseline")
 )
 
+# look up one baseline result for the text
 def bl(group, baseline, col):
     return baseline_summary.filter((pl.col("group") == group) & (pl.col("baseline") == baseline))[col][0]
 
+# the lowest prior-year total that earns the top value score
 v5_floor = scored.filter(pl.col("v_score") == 5)["prior_total"].min()
 
 # conversion and sustainer share by recency score
@@ -1828,6 +1970,7 @@ by_r = scored.group_by("r_score").agg(
 ).sort("r_score")
 r_rate = dict(zip(by_r["r_score"], by_r["rate"]))
 r_sust_mid = scored.filter(pl.col("r_score").is_in([3, 4]))["recurring_amt"].gt(0).mean()
+# share of donors in the $501 to $750 band who gave exactly $600
 share_600 = feat.filter(pl.col("prior_total").is_between(500, 750, closed="right")).select((pl.col("prior_total") == 600).mean()).item()
 
 show(baseline_summary.with_columns(pl.col("lift_top_1000").round(1)),
@@ -1863,6 +2006,8 @@ The campaign members table records who was solicited under which marketing code 
 
 ### Solicitation Volume Over Time
 
+The chunk below joins each solicitation to its channel and summarizes volume, reach, and response by year.
+
 ```{python}
 #| label: solicitation-volume
 # attach communication method to each solicitation and summarize volume by year and channel
@@ -1873,6 +2018,7 @@ solicit = (
                   never_donor=pl.col("constituent_id").str.starts_with("SYN-ND"))
 )
 
+# volume, reach, and response rate per fiscal year
 sol_by_year = (
     solicit.group_by("fy")
     .agg(
@@ -1884,12 +2030,14 @@ sol_by_year = (
     )
     .sort("fy")
 )
+# share of all solicitations sent through each channel
 method_share = (
     solicit.group_by("communication_method").agg(solicitations=pl.len())
     .with_columns(share=pl.col("solicitations") / pl.col("solicitations").sum())
     .sort("solicitations", descending=True)
 )
 legacy_method_share = method_share.filter(pl.col("communication_method") == "Legacy")["share"][0]
+# single years quoted in the text
 s21 = sol_by_year.filter(pl.col("fy") == 2021).row(0, named=True)
 s24 = sol_by_year.filter(pl.col("fy") == 2024).row(0, named=True)
 s25 = sol_by_year.filter(pl.col("fy") == 2025).row(0, named=True)
@@ -1897,6 +2045,8 @@ s26 = sol_by_year.filter(pl.col("fy") == 2026).row(0, named=True)
 
 show(sol_by_year, pct_cols=["response_rate"], caption="Solicitation volume and response rate by fiscal year")
 ```
+
+The next table splits all solicitations by communication method.
 
 ```{python}
 #| label: method-share
@@ -1915,20 +2065,24 @@ For each eligible donor, I counted solicitations, distinct marketing codes, and 
 #| label: solicitation-features
 # solicitation counts, responses, and channels per eligible donor in FY t, then banded for comparison
 
+# per person and year: solicitations, responses, and which channels reached them
 sol_py = solicit.group_by("constituent_id", "fy").agg(
     solicitations=pl.len(),
     responses=pl.col("responded").sum(),
     **{f"by_{m.lower().replace('-', '_')}": (pl.col("communication_method") == m).any()
        for m in ["Mail", "Email", "Digital", "Phone", "In-Person"]},
 )
+# donors with no solicitation record get zero counts and no channels
 feat_sol = (
     feat.join(sol_py.rename({"fy": "t"}), on=["constituent_id", "t"], how="left")
     .with_columns(pl.col("solicitations", "responses").fill_null(0),
                   pl.col("^by_.*$").fill_null(False))
 )
 share_solicited = (feat_sol["solicitations"] > 0).mean()
+# rank correlation between solicitations and prior-year giving
 rho_sol_prior = feat_sol.select(pl.corr("solicitations", "prior_total", method="spearman")).item()
 
+# bands for the conversion tables
 SOL_LABELS = ["none", "1 to 5", "6 to 10", "11 to 20", "21 to 40", "over 40"]
 RESP_LABELS = ["none", "1", "2", "3 or more"]
 feat_sol = feat_sol.with_columns(
@@ -1937,6 +2091,7 @@ feat_sol = feat_sol.with_columns(
     prior_band=pl.col("prior_total").cut([240, 500], labels=["$240 or less", "$241 to $500", "over $500"]),
 )
 
+# conversion by band, with median giving to show whether the band is just a giving effect
 def rate_table(by):
     return (
         feat_sol.group_by(by).agg(eligible=pl.len(), converters=pl.col("converted").sum(),
@@ -1949,6 +2104,8 @@ sol_rates = rate_table("sol_band")
 resp_rates = rate_table("resp_band")
 show(sol_rates, pct_cols=["rate"], pct_digits=3, caption="12 month conversion by number of solicitations in FY t")
 ```
+
+The same comparison for the number of responses a donor made in FY t:
 
 ```{python}
 #| label: response-rates
@@ -1969,7 +2126,9 @@ within = (
     .with_columns(rate=pl.col("converters") / pl.col("eligible"))
     .sort("prior_band", "sol_band")
 )
+# the top giving band, where any real effect should be easiest to see
 top_within = within.filter((pl.col("prior_band") == "over $500") & (pl.col("sol_band") != "none"))
+# the same comparison for responses
 resp_within = (
     feat_sol.group_by("prior_band", "resp_band")
     .agg(eligible=pl.len(), converters=pl.col("converted").sum())
@@ -1994,6 +2153,8 @@ Once prior-year giving is held constant, solicitation volume adds little. Among 
 
 ### Communication Channel
 
+The table compares conversion for donors who did and did not receive each channel in FY t.
+
 ```{python}
 #| label: channel-rates
 # conversion for donors who did or did not receive each communication channel in FY t
@@ -2004,6 +2165,7 @@ channel_rates = pl.concat([
     .with_columns(channel=pl.lit(label), rate=pl.col("converters") / pl.col("eligible"))
     for c, label in [("mail", "Mail"), ("email", "Email"), ("digital", "Digital"), ("phone", "Phone"), ("in_person", "In-Person")]
 ]).select("channel", "received", "eligible", "converters", "rate").sort("channel", "received")
+# in-person contact is rare, so its converter count is quoted in the text
 inperson_conv = channel_rates.filter((pl.col("channel") == "In-Person") & pl.col("received"))["converters"][0]
 
 show(channel_rates, pct_cols=["rate"], pct_digits=3, caption="Conversion for donors who did or did not receive each channel")
@@ -2013,10 +2175,13 @@ No channel stands out. Donors who received mail, email, digital, or phone solici
 
 ### Solicitations in the Outcome Year
 
+This chunk compares how often converters and non-converters were solicited in FY t and in the outcome year.
+
 ```{python}
 #| label: outcome-year-solicitations
 # average solicitations in FY t and in the outcome year, for converters and non-converters
 
+# solicitations in FY t+1, shifted back so they line up with cohort t
 next_year_sol = sol_py.select("constituent_id", t=pl.col("fy") - 1, next_year_solicitations=pl.col("solicitations"))
 outcome_sol = (
     feat_sol.join(next_year_sol, on=["constituent_id", "t"], how="left")
@@ -2025,6 +2190,7 @@ outcome_sol = (
     .agg(solicitations_fy_t=pl.col("solicitations").mean(), solicitations_outcome_year=pl.col("next_year_solicitations").mean())
     .sort("converted")
 )
+# results by converted status, for the text
 osol = {r["converted"]: r for r in outcome_sol.iter_rows(named=True)}
 
 show(outcome_sol, caption="Average solicitations in FY t and in the outcome year")
@@ -2046,10 +2212,13 @@ The Passport table summarizes each constituent's streaming by fiscal year and ge
 
 ### Who Shows Up in the Viewing Data
 
+The chunk below summarizes viewing per person and year, and checks how it overlaps with giving.
+
 ```{python}
 #| label: passport-coverage
 # viewing summarized per person and year, with the share who gave that year and who view again next year
 
+# titles, genres, average share watched, and favorite genre per person and year
 view_py = pv.group_by("constituent_id", "fiscal_year").agg(
     titles=pl.col("titles_viewed").sum(),
     genres=pl.len(),
@@ -2057,14 +2226,17 @@ view_py = pv.group_by("constituent_id", "fiscal_year").agg(
     top_genre=pl.col("genre").sort_by("titles_viewed", descending=True).first(),
 ).rename({"fiscal_year": "fy"})
 
+# marks the person-years with any giving
 donor_years_flag = panel.select("constituent_id", "fy", gave_that_year=pl.lit(True))
 viewer_years = sorted(view_py["fy"].unique().to_list())
 
+# share of this year's viewers who appear in next year's viewing data
 def viewer_retention(fy):
     this_year = view_py.filter(pl.col("fy") == fy)["constituent_id"]
     next_year = view_py.filter(pl.col("fy") == fy + 1)["constituent_id"]
     return this_year.is_in(next_year.implode()).mean() if next_year.len() else None
 
+# viewers per year, how many gave that year, and how many view again
 viewers_by_year = (
     view_py.join(donor_years_flag, on=["constituent_id", "fy"], how="left")
     .with_columns(pl.col("gave_that_year").fill_null(False),
@@ -2075,6 +2247,7 @@ viewers_by_year = (
     .sort("fy")
     .with_columns(viewing_again_next_year=pl.col("fy").map_elements(viewer_retention, return_dtype=pl.Float64))
 )
+# viewer retention next to donor retention, quoted in the text
 vret = viewers_by_year.filter(pl.col("viewing_again_next_year").is_not_null())["viewing_again_next_year"]
 donor_ret_unite = retention_df.filter(pl.col("fy") >= 2021)["retention"]
 v25 = viewers_by_year.filter(pl.col("fy") == 2025).row(0, named=True)
@@ -2089,15 +2262,19 @@ The surprising part is how little viewing carries over. Only `{python} pct(vret.
 
 ### Viewing and Conversion
 
+Next, viewing is attached to each eligible donor and compared with conversion by viewing level and genre.
+
 ```{python}
 #| label: passport-features
 # viewing features for eligible donors in FY t, and conversion by viewing level and genre
 
 ever_viewed = pv.select("constituent_id", "fiscal_year").unique()
+# attach FY t viewing to each eligible donor; non-viewers get zero titles
 feat_pv = feat.join(view_py.rename({"fy": "t"}), on=["constituent_id", "t"], how="left").with_columns(
     viewed_fy_t=pl.col("titles").is_not_null(),
     titles=pl.col("titles").fill_null(0),
 )
+# whether the donor had viewed in any year up to and including FY t
 viewed_by_t = (
     feat_pv.select("constituent_id", "t").join(ever_viewed, on="constituent_id")
     .filter(pl.col("fiscal_year") <= pl.col("t")).select("constituent_id", "t").unique()
@@ -2107,9 +2284,11 @@ feat_pv = feat_pv.join(viewed_by_t, on=["constituent_id", "t"], how="left").with
 
 share_viewed_t = feat_pv["viewed_fy_t"].mean()
 share_viewed_ever = feat_pv["viewed_by_t"].mean()
+# rank correlation between titles viewed and prior-year giving, among viewers
 rho_titles_prior = feat_pv.filter(pl.col("viewed_fy_t")).select(pl.corr("titles", "prior_total", method="spearman")).item()
 
 TITLE_LABELS = ["no viewing record", "1 to 5", "6 to 15", "16 to 40", "over 40"]
+# the three viewing features and their levels
 pv_levels = [
     ("Viewing record in FY t", pl.when(pl.col("viewed_fy_t")).then(pl.lit("yes")).otherwise(pl.lit("no"))),
     ("Titles viewed in FY t", pl.when(~pl.col("viewed_fy_t")).then(pl.lit("no viewing record"))
@@ -2123,6 +2302,7 @@ pv_rates = pl.concat([
     for name, expr in pv_levels
 ]).select("feature", "level", "eligible", "converters", "rate").sort("feature", "level")
 
+# look up one result for the text
 def pvr(feature, level):
     return pv_rates.filter((pl.col("feature") == feature) & (pl.col("level") == level)).row(0, named=True)
 
@@ -2145,6 +2325,7 @@ pv_within = (
     .with_columns(rate=pl.col("converters") / pl.col("eligible"))
     .sort("prior_band", "viewing")
 )
+# viewers and non-viewers in the top giving band, quoted in the text
 top_pv = {r["viewing"]: r for r in pv_within.filter(pl.col("prior_band") == "over $500").iter_rows(named=True)}
 show(pv_within, pct_cols=["rate"], pct_digits=3, caption="Conversion for viewers and non-viewers within prior-year giving bands")
 ```
@@ -2162,6 +2343,8 @@ Within each giving band, viewers and non-viewers convert at similar rates. In th
 The constituents table has one row per person with fields measured at the end of the data (FY2026). These include PBS classifications (major donor class, annual giving group, sustainer flag), demographics, and three University of Utah dollar fields that the problem statement treats as capacity information. A snapshot field can only be used as a feature if its value at an earlier prediction date would have been the same, or can be rebuilt. The first question is therefore how each field relates to giving in FY2026 and earlier.
 
 ### What the Classification Fields Encode
+
+The chunk below rebuilds each person's PBS giving from the panel and compares it with the snapshot's classification fields.
 
 ```{python}
 #| label: snapshot-status
@@ -2181,6 +2364,7 @@ status = (
                   pl.col("major_before_fy26").fill_null(False))
 )
 
+# what share of each major donor class actually gave $1,200 in FY2026 or before
 class_decode = (
     status.group_by(major_donor_class=pl.col("major_donor_class_pbs_utah").fill_null("(blank)"))
     .agg(constituents=pl.len(),
@@ -2189,6 +2373,7 @@ class_decode = (
          min_fy26_total=pl.col("total_fy26").min(), max_fy26_total=pl.col("total_fy26").max())
     .sort("constituents")
 )
+# the FY2026 giving range inside each annual giving group
 group_decode = (
     status.group_by("annual_giving_group")
     .agg(constituents=pl.len(),
@@ -2197,10 +2382,13 @@ group_decode = (
          max_fy26_total=pl.col("total_fy26").filter(pl.col("total_fy26") > 0).max())
     .sort("min_fy26_total", nulls_last=False)
 )
+# share of people whose sustainer flag matches having recurring gifts in FY2026
 sustainer_match = ((status["sustainer_pbs_utah"]) == (status["recurring_fy26"] > 0)).mean()
 
 show(class_decode, pct_cols=["major_in_fy26", "major_before_fy26"], caption="Major donor class compared with FY2026 giving")
 ```
+
+The annual giving group gets the same comparison:
 
 ```{python}
 #| label: group-decode
@@ -2222,7 +2410,9 @@ The problem statement lists University of Utah capacity information as an input.
 ```{python}
 #| label: uofu-decode
 
+# people with any PBS giving, for the lifetime comparisons
 givers = status.filter(pl.col("lifetime_pbs") > 0)
+# test each UofU dollar field against the PBS amount it may copy
 uofu_checks = pl.DataFrame([
     {"field": "Lifetime UofU Fundraising", "compared_with": "lifetime PBS giving",
      "check": "correlation", "value": givers.select(pl.corr("lifetime_uofu_fundraising", "lifetime_pbs")).item()},
@@ -2247,12 +2437,15 @@ uofu_conv = (
     .with_columns(rate=pl.col("converters") / pl.col("eligible"), share_of_converters=pl.col("converters") / pl.col("converters").sum())
     .sort("band")
 )
+# the top and bottom bands, quoted in the text
 uofu_top = uofu_conv.filter(pl.col("band") == "over $5,000").row(0, named=True)
 uofu_low = uofu_conv.filter(pl.col("band") == "$1,000 or less").row(0, named=True)
 
 show(uofu_checks.with_columns(value=pl.when(pl.col("check") == "correlation").then(pl.col("value").round(2).cast(pl.String))
                               .otherwise((pl.col("value") * 100).round(1).cast(pl.String) + "%")), caption="How the UofU dollar fields relate to PBS giving")
 ```
+
+The table shows how strongly lifetime UofU fundraising seems to predict conversion, which is the leak it would bring into a model.
 
 ```{python}
 #| label: uofu-conversion
@@ -2274,15 +2467,18 @@ The remaining fields describe the person rather than their giving. Age can be sh
 ```{python}
 #| label: usable-snapshot
 
+# add the snapshot fields that do not encode giving
 feat_demo = feat.join(
     con.select("constituent_id", "age", "gender", "address_state", "primary_constituent_type", "spouse_constituent_id"),
     on="constituent_id", how="left",
 ).with_columns(
+    # age is recorded in 2026, so subtract the years back to FY t
     age_at_t=pl.col("age") - (2026 - pl.col("t")),
     utah=pl.col("address_state") == "UT",
     has_spouse=pl.col("spouse_constituent_id").is_not_null(),
 )
 AGE_LABELS = ["under 41", "41 to 55", "56 to 70", "71 to 85", "over 85"]
+# each field and the levels it is grouped into
 demo_specs = [
     ("Age at prediction date", pl.col("age_at_t").cut([40, 55, 70, 85], labels=AGE_LABELS).cast(pl.String)),
     ("Gender", pl.col("gender")),
@@ -2295,8 +2491,10 @@ demo_rates = pl.concat([
     .agg(eligible=pl.len(), converters=pl.col("converted").sum())
     .with_columns(feature=pl.lit(name), rate=pl.col("converters") / pl.col("eligible"))
     for name, expr in demo_specs
+# drop levels too small to give a stable rate
 ]).filter(pl.col("eligible") >= 500).select("feature", "level", "eligible", "converters", "rate").sort("feature", "level")
 
+# look up one rate for the text
 def dr(feature, level):
     return demo_rates.filter((pl.col("feature") == feature) & (pl.col("level") == level))["rate"][0]
 
@@ -2337,20 +2535,26 @@ From FY2022 to FY2025, each of eight officer portfolios selected 125 donors a ye
 
 ### How the Program Was Run
 
+The chunk below summarizes the cultivation table by year and checks how the program rolled out across portfolios.
+
 ```{python}
 #| label: cultivation-setup
 
+# cultivation rows keyed like the cohorts, with each portfolio's rollout year attached
 cult = (
     cu.rename({"synthetic_id": "constituent_id", "fiscal_year": "t"})
     .join(op.select("portfolio_id", "rollout_fy"), on="portfolio_id", how="left")
 )
+# selections, contacts, holdouts, and adopting portfolios per year
 cult_summary = (
     cult.group_by("t")
     .agg(selected=pl.len(), contacted=pl.col("contacted").sum(), held_out=pl.col("holdout").sum(),
          in_adopting_portfolios=pl.col("program_adopted").sum())
     .sort("t")
 )
+# the adoption flag should switch on exactly at each portfolio's rollout year
 adoption_matches_rollout = (cult["program_adopted"] == (cult["t"] >= cult["rollout_fy"].fill_null(9999))).mean()
+# how many years each person was selected
 times_selected = cult.group_by("constituent_id").agg(times=pl.len())["times"].value_counts().sort("times")
 selected_once = times_selected.filter(pl.col("times") == 1)["count"][0]
 selected_people = cult["constituent_id"].n_unique()
@@ -2369,6 +2573,8 @@ The timing lines up with the cohorts used in this notebook. `{python} pct(gave_i
 
 ### Who Gets Selected
 
+Next, each cultivation assignment is matched to its cohort, so selected, held-out, and non-selected donors can be compared on the same features.
+
 ```{python}
 #| label: cultivation-selection
 # match cultivation assignments to cohorts and compare selected, held-out, and non-selected donors
@@ -2377,16 +2583,20 @@ cult_cohorts = (
     feat.filter(pl.col("t").is_between(2022, 2025))
     .join(cult.select("constituent_id", "t", "contacted", "program_adopted"), on=["constituent_id", "t"], how="left")
     .with_columns(
+        # donors with no cultivation row were never selected that year
         group=pl.when(pl.col("contacted").is_null()).then(pl.lit("not selected"))
         .when(pl.col("contacted")).then(pl.lit("selected, contacted"))
         .otherwise(pl.lit("selected, held out")),
+        # each donor's rank by prior-year giving as a share of the cohort, so 0.01 is the top 1%
         prior_rank=pl.col("prior_total").rank(descending=True).over("t") / pl.len().over("t"),
     )
 )
+# how much of the eligible pool is selected, and how much of the selection is eligible
 selected_share_of_eligible = cult_cohorts["contacted"].is_not_null().mean()
 selected_in_eligible = cult.join(cult_cohorts.select("constituent_id", "t"), on=["constituent_id", "t"], how="semi").height / cult.height
 median_rank_selected = cult_cohorts.filter(pl.col("contacted").is_not_null())["prior_rank"].median()
 
+# giving history and next-year conversion for each group
 selection_profile = (
     cult_cohorts.group_by("group")
     .agg(
@@ -2415,6 +2625,7 @@ The held-out donors were selected in the same way as the contacted donors but we
 
 import math
 
+# contacted minus held-out conversion, with the usual standard error for a difference in proportions
 def effect_row(label, df):
     treated = df.filter(pl.col("contacted") == True)
     control = df.filter(pl.col("contacted") == False)
@@ -2425,6 +2636,7 @@ def effect_row(label, df):
     return {"group": label, "contacted": n1, "contacted_rate": p1, "held_out": n0, "held_out_rate": p0,
             "difference": diff, "ci_low": diff - 1.96 * se, "ci_high": diff + 1.96 * se}
 
+# only selected donors, since the holdout was drawn from them
 selected_only = cult_cohorts.filter(pl.col("contacted").is_not_null())
 effects = pl.DataFrame([
     effect_row("all selected donors", selected_only),
@@ -2432,6 +2644,7 @@ effects = pl.DataFrame([
     effect_row("portfolios that had not adopted", selected_only.filter(~pl.col("program_adopted"))),
     effect_row("never-major donors only", selected_only.filter(~pl.col("former_major"))),
 ])
+# results by group, for the text
 eff = {r["group"]: r for r in effects.iter_rows(named=True)}
 show(effects, pct_cols=["contacted_rate", "held_out_rate", "difference", "ci_low", "ci_high"], pct_digits=2, caption="Contacted minus held-out conversion, with 95% intervals")
 ```
@@ -2440,9 +2653,12 @@ Contact roughly doubles the chance of becoming a major donor the next year: `{py
 
 ### How Much Conversion Runs Through the Program
 
+This chunk counts how many new major donors had been selected or contacted the year before, and compares conversion by group within giving bands.
+
 ```{python}
 #| label: cultivation-share
 
+# new major donors in FY t+1, and how many were selected or contacted in FY t
 def program_share(t):
     new_next = (
         panel.filter((pl.col("fy") == t + 1) & pl.col("major"))
@@ -2457,6 +2673,7 @@ def program_share(t):
     }
 
 program_shares = pl.DataFrame([program_share(t) for t in range(2022, 2026)])
+# totals across FY2022 to FY2025
 ps_tot = program_shares.select(pl.exclude("cohort").sum()).row(0, named=True)
 
 # within prior-giving bands: contacted, held out, and not selected
@@ -2467,6 +2684,7 @@ band_groups = (
     .with_columns(rate=pl.col("converters") / pl.col("donor_years"))
     .sort("prior_band", "group")
 )
+# rates by band and group, for the text
 bg = {(r["prior_band"], r["group"]): r["rate"] for r in band_groups.iter_rows(named=True)}
 
 # share of cohort converters who were contacted
@@ -2479,6 +2697,8 @@ contact_attrib = ps_tot["contacted_in_fy_t"] * (1 - eff["all selected donors"]["
 
 show(program_shares, caption="New major donors who were selected or contacted the year before")
 ```
+
+The same three groups, compared within bands of prior-year giving:
 
 ```{python}
 #| label: cultivation-bands
@@ -2502,6 +2722,8 @@ Federal funding for public broadcasting ended in 2025, and FY2026 (July 2025 to 
 
 ### What Changed in FY2026
 
+The chunk below sorts each donor-year into a first gift, a repeat from last year, or a return after a gap, and tracks how repeat donors changed their giving.
+
 ```{python}
 #| label: influx-donors
 # classify each donor-year as a first gift, a repeat from last year, or a return after a gap
@@ -2510,6 +2732,7 @@ donor_kind = (
     panel.filter(pl.col("fy") >= 2020)
     .join(first_gift_fy, on="constituent_id")
     .sort("constituent_id", "fy")
+    # each person's previous giving year and amount
     .with_columns(prev_fy=pl.col("fy").shift(1).over("constituent_id"),
                   prev_total=pl.col("total").shift(1).over("constituent_id"))
     .filter(pl.col("fy") >= 2021)
@@ -2517,11 +2740,13 @@ donor_kind = (
                   .when(pl.col("prev_fy") == pl.col("fy") - 1).then(pl.lit("gave last year"))
                   .otherwise(pl.lit("returning after a gap")))
 )
+# donors, revenue, and median gift for each kind of donor-year
 kind_by_year = (
     donor_kind.group_by("fy", "kind")
     .agg(donors=pl.len(), revenue=pl.col("total").sum(), median_gift=pl.col("total").median())
     .sort("fy", "kind")
 )
+# among donors who also gave last year, how many gave more or less, and the net dollar change
 retained_change = (
     donor_kind.filter(pl.col("kind") == "gave last year")
     .group_by("fy")
@@ -2531,12 +2756,15 @@ retained_change = (
          net_change=(pl.col("total") - pl.col("prev_total")).sum())
     .sort("fy")
 )
+# lookups for the text
 kb = {(r["fy"], r["kind"]): r for r in kind_by_year.iter_rows(named=True)}
 rc = {r["fy"]: r for r in retained_change.iter_rows(named=True)}
 rc_before = retained_change.filter(pl.col("fy") < 2026)
 
 show(kind_by_year, caption="First-time, retained, and returning donors by fiscal year")
 ```
+
+The next table follows donors who also gave the year before:
 
 ```{python}
 #| label: influx-retained
@@ -2564,6 +2792,7 @@ by_group_year = (
     .sort("t", "group")
 )
 gy = {(r["t"], r["group"]): r["rate"] for r in by_group_year.iter_rows(named=True)}
+# the three cohorts before the influx, for comparison with FY2025
 held_before = [gy[(t, "selected, held out")] for t in (2022, 2023, 2024)]
 contacted_before = [gy[(t, "selected, contacted")] for t in (2022, 2023, 2024)]
 
@@ -2574,9 +2803,12 @@ Conversion rose in FY2026 among held-out donors as well as contacted donors. Hel
 
 ### New Major Donors in FY2026
 
+The table counts new major donors by the tier they reached in each year.
+
 ```{python}
 #| label: influx-new-majors
 
+# new major donors in a year, by the tier they reached
 def new_major_tiers(fy):
     new = (
         panel.filter((pl.col("fy") == fy) & pl.col("major"))
@@ -2596,6 +2828,7 @@ new_tiers = (
     new_tiers.select("fy", *[t for t in TIER_LABELS[1:] if t in new_tiers.columns])
     .with_columns(total=pl.sum_horizontal(pl.exclude("fy")))
 )
+# lookups for the text
 nt = {r["fy"]: r for r in new_tiers.iter_rows(named=True)}
 nt_before = new_tiers.filter(pl.col("fy") < 2026)
 
@@ -2606,16 +2839,21 @@ FY2026 produced `{python} n(nt[2026]["total"])` new major donors, compared with 
 
 ### Results With and Without the Last Year
 
+To see how much the FY2025 cohort moves the main results, the chunk below computes them with and without it.
+
 ```{python}
 #| label: influx-sensitivity
 
+# 12 month cohorts from FY2021, with and without the FY2025 cohort
 c12 = cohorts.filter((pl.col("window") == 1) & (pl.col("t") >= 2021))
 rate_with = c12["converted"].mean()
 rate_without = c12.filter(pl.col("t") < 2025)["converted"].mean()
 
+# the prior-year ranking's average recall, with and without FY2025
 rec_with = rec12.select(pl.col("recall_top_10pct", "recall_top_1000").mean()).row(0, named=True)
 rec_without = rec12.filter(pl.col("cohort") < 2025).select(pl.col("recall_top_10pct", "recall_top_1000").mean()).row(0, named=True)
 
+# the three results side by side
 sensitivity = pl.DataFrame([
     {"measure": "12 month conversion rate, pooled", "with_FY2025_cohort": rate_with, "without_FY2025_cohort": rate_without},
     {"measure": "Prior-year ranking, recall in top 10%", "with_FY2025_cohort": rec_with["recall_top_10pct"], "without_FY2025_cohort": rec_without["recall_top_10pct"]},
@@ -2648,9 +2886,11 @@ The README asks that training and test data be split by donor with spouses kept 
 ```{python}
 #| label: spouses
 
+# each married person and their spouse; every couple appears twice
 spouse_map = con.filter(pl.col("spouse_constituent_id").is_not_null()).select("constituent_id", spouse=pl.col("spouse_constituent_id"))
 pairs = spouse_map.height // 2
 
+# how many eligible donors have a spouse, and how often the spouse is also eligible
 c12_sp = c12.join(spouse_map, on="constituent_id", how="left")
 eligible_with_spouse = c12_sp["spouse"].is_not_null().mean()
 with_sp = c12_sp.filter(pl.col("spouse").is_not_null())
@@ -2674,6 +2914,7 @@ same_year = (
 )
 both_gave_share = same_year["spouse_total"].is_not_null().mean()
 spouse_corr = same_year.filter(pl.col("spouse_total").is_not_null()).select(pl.corr("total", "spouse_total", method="spearman")).item()
+# major donor-years for married people, and whether the spouse was also major that year
 major_years_with_spouse = (
     panel.filter(pl.col("major")).join(spouse_map, on="constituent_id")
     .join(panel.filter(pl.col("major")).select(spouse=pl.col("constituent_id"), fy=pl.col("fy"), spouse_major=pl.lit(True)), on=["spouse", "fy"], how="left")
@@ -2821,6 +3062,7 @@ quoted = {
     "prior-year ranking top 10% high": (pct(rec12["recall_top_10pct"].max(), 0), "91%"),
     "former majors about half of converters": (round(r12_former["converters"] / r12["converters"], 1), 0.5),
 }
+# stop the render if any number in the concerns list no longer matches the data
 mismatched = {k: v for k, v in quoted.items() if v[0] != v[1]}
 assert not mismatched, f"Concerns list is out of date: {mismatched}"
 ```

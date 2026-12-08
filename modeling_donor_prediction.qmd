@@ -239,12 +239,16 @@ assert (frame["contacted"] & frame["held_out"]).sum() == 0
 assert ((frame["contacted"] | frame["held_out"]) == frame["selected"]).all()
 ```
 
+The table below summarizes the feature table by period, which shows how few converters each test cohort holds.
+
 ```{python}
 #| label: feature-table-summary
 
+# the four periods the notebook treats differently: legacy history, training only, test, and final check
 ERAS = ["legacy era, FY1999 to FY2020", "FY2021 (training only)", "FY2022 to FY2024 (test)", "FY2025 (final check)"]
 era = (pl.when(pl.col("t") < 2021).then(pl.lit(ERAS[0])).when(pl.col("t") == 2021).then(pl.lit(ERAS[1]))
        .when(pl.col("t") <= 2024).then(pl.lit(ERAS[2])).otherwise(pl.lit(ERAS[3])).cast(pl.Enum(ERAS)))
+# donor-years, converters for each outcome window, and engagement coverage in each period
 era_summary = (
     frame.group_by(era=era)
     .agg(cohorts=pl.col("t").n_unique(), donor_years=pl.len(),
@@ -791,6 +795,7 @@ def quintile(col, descending=False):
 rfv_days = bp.giving_features(frame, person_years, bp.individual_gifts(clean)).select(
     "constituent_id", "t", rfv_days="days_since_last_gift"
 )
+# add the simple rules and the RFV score to every donor-year; w is the sampling weight, 1 for everyone here
 scored = (
     frame.join(rfv_days, on=["constituent_id", "t"], how="left")
     .with_columns(
@@ -803,6 +808,7 @@ scored = (
 )
 assert scored.height == frame.height
 
+# each baseline's name and the column it ranks by
 BASELINES = {
     "prior-year giving": "prior_total",
     "former major or $500": "rule_former_or_500",
@@ -814,30 +820,38 @@ BASELINES = {
 
 ### Baselines on the Test Cohorts
 
+The chunk below scores each baseline on the three test cohorts, with bootstrap intervals that keep couples together.
+
 ```{python}
 #| label: baselines-test
 
+# the three test cohorts, overall and for never-major donors
 test_scored = scored.filter(pl.col("t").is_in(TEST_COHORTS))
 test_never = test_scored.filter(~pl.col("former_major"))
 boot_all = bootstrap(test_scored, BASELINES)
 boot_never = bootstrap(test_never, BASELINES)
 
+# recall, precision, and lift at 1,000, with couple-clustered bootstrap intervals
 baseline_table = pl.concat([
     summarize(boot_all, "baseline").with_columns(group=pl.lit("all eligible")),
     summarize(boot_never, "baseline").with_columns(group=pl.lit("never major")),
 ]).select("group", "baseline", "recall", "recall_low", "recall_high", "precision", "lift", "lift_low", "lift_high")
+# lookups by baseline name for the text
 ba = {r["baseline"]: r for r in baseline_table.filter(pl.col("group") == "all eligible").iter_rows(named=True)}
 bn = {r["baseline"]: r for r in baseline_table.filter(pl.col("group") == "never major").iter_rows(named=True)}
 
 # a random list of 1,000 holds K / cohort size of the converters on average
 random_all = K * len(TEST_COHORTS) / test_scored.height
 random_never = K * len(TEST_COHORTS) / test_never.height
+# is the former-major rule measurably better than the prior-year ranking?
 former_vs_prior = paired_difference(boot_all, "former major or $500", "prior-year giving")
 former_vs_prior_never = paired_difference(boot_never, "former major or $500", "prior-year giving")
 
 show(baseline_table, pct_cols=["recall", "recall_low", "recall_high", "precision"],
      caption="Baselines at a list of 1,000, FY2022 to FY2024 test cohorts, with couple-clustered 95% intervals")
 ```
+
+Recall for the two bars in each test cohort separately shows how much they move from year to year:
 
 ```{python}
 #| label: baselines-by-cohort
@@ -854,6 +868,7 @@ def recall_by_cohort(df, scores, k=K):
         rows.append(row)
     return pl.DataFrame(rows)
 
+# the two bars every model has to clear
 bars = {k: BASELINES[k] for k in ("prior-year giving", "former major or $500")}
 by_cohort = recall_by_cohort(test_scored, bars).join(
     recall_by_cohort(test_never, bars).rename({"converters": "never_major_converters",
@@ -880,10 +895,12 @@ Officers chose about 1,000 donors a year, but contact raised conversion among th
 ```{python}
 #| label: baselines-no-contact
 
+# held-out donors stand in for all selected donors, so each is weighted by selected over held out
 held_weight = (
     clean["cultivation"].filter(pl.col("fiscal_year").is_in(TEST_COHORTS))
     .group_by(t=pl.col("fiscal_year").cast(pl.Int32)).agg(w_held=pl.len() / pl.col("holdout").sum())
 )
+# drop contacted donors, keep held-out and never-selected donors, and mark officer selection as a ranking
 no_contact = (
     test_scored.filter(~pl.col("contacted"))
     .join(held_weight, on="t", how="left")
@@ -892,6 +909,7 @@ no_contact = (
         officer=pl.col("held_out").cast(pl.Int32),
     )
 )
+# officer selection joins the baselines on this pool
 NO_CONTACT_BASELINES = {"officer selection": "officer", **BASELINES}
 boot_nc = bootstrap(no_contact, NO_CONTACT_BASELINES)
 boot_nc_never = bootstrap(no_contact.filter(~pl.col("former_major")), NO_CONTACT_BASELINES)
@@ -899,6 +917,7 @@ nc_table = pl.concat([
     summarize(boot_nc, "baseline").with_columns(group=pl.lit("all eligible")),
     summarize(boot_nc_never, "baseline").with_columns(group=pl.lit("never major")),
 ]).select("group", "baseline", "recall", "recall_low", "recall_high", "precision", "lift")
+# lookups for the text
 nc = {r["baseline"]: r for r in nc_table.filter(pl.col("group") == "all eligible").iter_rows(named=True)}
 ncn = {r["baseline"]: r for r in nc_table.filter(pl.col("group") == "never major").iter_rows(named=True)}
 show(nc_table, pct_cols=["recall", "recall_low", "recall_high", "precision"],
@@ -908,6 +927,8 @@ show(nc_table, pct_cols=["recall", "recall_low", "recall_high", "precision"],
 On the no-contact pool officer selection holds `{python} pct(nc["officer selection"]["recall"])` of converters (`{python} pct(nc["officer selection"]["recall_low"])` to `{python} pct(nc["officer selection"]["recall_high"])`), close to the prior-year ranking's `{python} pct(nc["prior-year giving"]["recall"])`. Among never-major donors officers hold `{python} pct(ncn["officer selection"]["recall"])` against `{python} pct(ncn["prior-year giving"]["recall"])` for the ranking, with very wide intervals because they rest on `{python} n(no_contact["held_out"].sum())` held-out donor-years. Every model is scored on this pool as well, as an illustration of how a model would be compared with officers' choices once real contact records exist.
 
 ### Bars the Model Has to Clear
+
+Before any model is compared, the evaluation code has to reproduce the group EDA's published bars to the decimal. The asserts below stop the render if it does not.
 
 ```{python}
 #| label: benchmark-reproduction
@@ -932,6 +953,7 @@ assert published(va["$500 or more in FY t"], 68.5, 62.0, 75.2) and published(va[
 assert published(nc["officer selection"], 70.8, 52.4, 80.7) and published(nc["prior-year giving"], 72.2, 57.8, 83.4)
 assert published(ncn["officer selection"], 42.5, 12.3, 63.0) and published(ncn["prior-year giving"], 61.0, 34.7, 77.1)
 
+# the bars collected in one table
 bars_table = pl.DataFrame([
     {"group": "all eligible", "measure": "recall at 1,000", "prior_year_giving": ba["prior-year giving"]["recall"],
      "former_major_or_500": ba["former major or $500"]["recall"], "officer_selection_no_contact": nc["officer selection"]["recall"]},
@@ -1276,12 +1298,16 @@ show(check_summary.filter(pl.col("group").is_in(["all eligible", "never major"])
      caption="Validation code checks: both check models reproduce the prior-year bar")
 ```
 
+The two check models' training data and run time by test cohort:
+
 ```{python}
 #| label: harness-check-tables
 
 show(check_timing.with_columns(pl.col("fit_seconds", "predict_seconds").round(3)),
      caption="Rolling test for the two check models: training data and run time by test cohort")
 ```
+
+The tuning check's cross-validation results:
 
 ```{python}
 #| label: tune-check-table
@@ -1395,6 +1421,8 @@ SCREEN = [
 assert len({s["name"] for s in SCREEN}) == len(SCREEN)
 ```
 
+The next chunk fits every model in the screen. Each fit is cached, so later renders read the saved predictions.
+
 ```{python}
 #| label: screen-run
 
@@ -1406,9 +1434,12 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 screen_runs = {s["name"]: cached_nested(s, s["grid"]) for s in SCREEN}
 ```
 
+This chunk evaluates the screen: recall at 1,000, the paired gain over the prior-year ranking, and average precision for every model.
+
 ```{python}
 #| label: screen-results
 
+# test-cohort scores for each model, then recall and paired differences against the bars
 screen_preds = {name: run[0] for name, run in screen_runs.items()}
 screen_summary, screen_diffs, screen_boots = evaluate_models(screen_preds)
 family = {s["name"]: s["family"] for s in SCREEN}
@@ -1421,15 +1452,18 @@ def test_average_precision(score_col, df=test_scored):
         vals.append(average_precision_score(d["y"].cast(pl.Int8).to_numpy(), d[score_col].to_numpy()))
     return float(np.mean(vals))
 
+# one column of scores per model, for average precision
 with_scores = test_scored
 for m, p in screen_preds.items():
     with_scores = with_scores.join(p.rename({"score": f"score__{m}"}), on=["constituent_id", "t"], how="left")
 
+# summary rows by ranking name for one donor group
 def grp(g):
     return {r["ranking"]: r for r in screen_summary.filter(pl.col("group") == g).iter_rows(named=True)}
 s_all, s_never, s_nc = grp("all eligible"), grp("never major"), grp("no contact")
 d = {(r["group"], r["model"], r["versus"]): r for r in screen_diffs.iter_rows(named=True)}
 
+# one row per model: recall, paired gain over the prior-year ranking, and average precision
 screen_table = pl.DataFrame([
     {"model": m, "family": family[m],
      "recall_all": s_all[m]["recall"],
@@ -1451,6 +1485,7 @@ clears = {
     (g, b): [m for m in screen_preds if d[(g, m, b)]["low"] > 0]
     for g in ("all eligible", "never major", "no contact") for b in ("prior-year giving", "former major or $500")
 }
+# the two bars as rows at the top of the table, for comparison
 bar_rows = pl.DataFrame([
     {"model": b, "family": "baseline", "recall_all": s_all[b]["recall"], "recall_never_major": s_never[b]["recall"],
      "recall_no_contact": s_nc[b]["recall"], "test_average_precision": test_average_precision(BASELINES[b])}
@@ -1463,11 +1498,14 @@ show(screen_display.with_columns(pl.col("test_average_precision").round(3), pl.c
      caption="Screen of model families: recall at 1,000 on the FY2022 to FY2024 test cohorts, and the paired gain over the prior-year ranking in percentage points")
 ```
 
+The chart below shows each model's paired gain over the prior-year ranking with its 95% interval, for all eligible donors and for never-major donors.
+
 ```{python}
 #| label: screen-plot
 #| fig-height: 7
 
 # paired gain over the prior-year ranking, the comparison the 95% rule is applied to
+# order models by overall recall so the chart reads top to bottom
 plot_order = screen_table.sort("recall_all")["model"].to_list()
 plot_df = (
     screen_diffs.filter(pl.col("group").is_in(["all eligible", "never major"]) & (pl.col("versus") == "prior-year giving"))
@@ -1481,6 +1519,7 @@ plot_df = (
 plot_df["model"] = pd.Categorical(plot_df["model"], categories=plot_order, ordered=True)
 
 (
+    # one interval per model; a filled point means the interval sits above zero
     ggplot(plot_df, aes("difference", "model"))
     + geom_vline(xintercept=0, color="#52514e", size=0.6)
     + geom_errorbarh(aes(xmin="low", xmax="high"), height=0, color="#2a78d6", size=0.7)
@@ -1495,10 +1534,14 @@ plot_df["model"] = pd.Categorical(plot_df["model"], categories=plot_order, order
 )
 ```
 
+The run times and the settings tuning chose:
+
 ```{python}
 #| label: screen-timing
 
+# fit and tuning times saved with each cached run
 screen_timing = pl.concat([run[1] for run in screen_runs.values()], how="diagonal_relaxed")
+# total minutes per model and the setting tuning chose in each test cohort
 timing_table = (
     screen_timing.group_by("model", maintain_order=True)
     .agg(total_minutes=((pl.col("tuning_seconds") + pl.col("fit_seconds") + pl.col("predict_seconds")).sum() / 60),
@@ -1553,12 +1596,14 @@ The comparisons answer three questions. Do the engineered features help (use + e
 ```{python}
 #| label: feature-sets
 
+# feature names with the given status in the registry
 def by_status(*statuses):
     return [f for f, (_, status, _) in FEATURES.items() if status in statuses]
 
 ENGAGEMENT = [f for f, (group, _, _) in FEATURES.items() if group in ("solicitation", "Passport")]
 ALL_FEATURES = by_status("use", "test", "engineered", "training only")
 assert ALL_FEATURES == SCREEN_FEATURES   # same list and order, so the screen's fits are reused from the cache
+# five feature sets, from the group EDA use list to everything
 FEATURE_SETS = {
     "group EDA use list": by_status("use", "training only"),
     "use + test": by_status("use", "test", "training only"),
@@ -1568,6 +1613,7 @@ FEATURE_SETS = {
 }
 
 screen_by_name = {s["name"]: s for s in SCREEN}
+# the four models carried forward from the screen
 SHORTLIST = {
     "logistic regression (L2)": screen_by_name["logistic regression (L2)"],
     "logistic regression (L1)": screen_spec("logistic regression (L1)", "linear",
@@ -1577,6 +1623,7 @@ SHORTLIST = {
     "XGBoost": screen_by_name["XGBoost"],
 }
 
+# fit every shortlisted model on every feature set; results come from the cache after the first render
 feature_runs = {
     (m, fs): cached_nested({**spec, "features": feats}, spec["grid"])
     for m, spec in SHORTLIST.items() for fs, feats in FEATURE_SETS.items()
@@ -1587,9 +1634,12 @@ feature_runs[("logistic regression (L2)", "all + constituent type")] = cached_ne
     {**l2, "features": [*ALL_FEATURES, "type_group"]}, l2["grid"])
 ```
 
+The chunk below evaluates each shortlisted model on each feature set.
+
 ```{python}
 #| label: feature-results
 
+# evaluate every model and feature-set pair the same way as the screen
 fs_preds = {f"{m} | {fs}": run[0] for (m, fs), run in feature_runs.items()}
 fs_summary, fs_bar_diffs, fs_boots = evaluate_models(fs_preds)
 
@@ -1600,6 +1650,7 @@ for name, p in fs_preds.items():
 def fs_row(g, name):
     return fs_summary.filter((pl.col("group") == g) & (pl.col("ranking") == name)).row(0, named=True)
 
+# one row per model and feature set
 fs_table = pl.DataFrame([
     {"model": m, "feature_set": fs,
      "features": len(FEATURE_SETS[fs]) if fs in FEATURE_SETS else len(ALL_FEATURES) + 1,
@@ -1609,12 +1660,15 @@ fs_table = pl.DataFrame([
      "test_average_precision": test_average_precision(f"score__{m} | {fs}", fs_with)}
     for (m, fs) in feature_runs
 ])
+# lookups for the text
 ft = {(r["model"], r["feature_set"]): r for r in fs_table.iter_rows(named=True)}
 fd = {(r["group"], r["model"]): r for r in fs_bar_diffs.filter(pl.col("versus") == "prior-year giving").iter_rows(named=True)}
 show(fs_table.with_columns(pl.col("test_average_precision").round(3)),
      pct_cols=["recall_all", "recall_never_major", "recall_no_contact"],
      caption="Shortlisted models on each feature set: recall at 1,000 on the FY2022 to FY2024 test cohorts")
 ```
+
+Each question is then answered as a paired difference between two feature sets of the same model.
 
 ```{python}
 #| label: feature-effects
@@ -1626,6 +1680,7 @@ QUESTIONS = {
     "solicitation and Passport": ("all", "all without solicitation and Passport"),
     "everything beyond the use list": ("all", "group EDA use list"),
 }
+# paired difference for each model and question, overall and for never-major donors
 effect_rows = []
 for m in SHORTLIST:
     for q, (a, b) in QUESTIONS.items():
@@ -1635,6 +1690,7 @@ for m in SHORTLIST:
             row |= {f"{label}_gain": 100 * diff["difference"], f"{label}_low": 100 * diff["low"],
                     f"{label}_high": 100 * diff["high"]}
         effect_rows.append(row)
+# the constituent-type sensitivity check
 sens = paired_difference(fs_boots["all eligible"], "logistic regression (L2) | all + constituent type",
                          "logistic regression (L2) | all")
 effect_rows.append({"model": "logistic regression (L2)", "question": "constituent type (sensitivity)",
@@ -1645,15 +1701,19 @@ show(effects.with_columns(pl.exclude("model", "question").round(1)),
      caption="What each feature group adds: paired gain in recall at 1,000, percentage points, with 95% intervals")
 ```
 
+This chunk gathers the ranges quoted in the text below and checks the claims they support.
+
 ```{python}
 #| label: feature-effect-ranges
 
 linear_ebm = ["logistic regression (L2)", "logistic regression (L1)", "explainable boosting machine"]
 main_qs = ["engineered features", "group EDA test features", "solicitation and Passport", "everything beyond the use list"]
+# gains for the linear models and the boosting machine, and any interval that excludes zero
 le_gains = [ef_[(m, q)]["all_gain"] for m in linear_ebm for q in main_qs]
 le_excluding_zero = [(m, q) for m in linear_ebm for q in main_qs if ef_[(m, q)]["all_high"] < 0 or ef_[(m, q)]["all_low"] > 0]
 engagement = [ef_[(m, "solicitation and Passport")] for m in SHORTLIST]
 l1_use = fd[("all eligible", "logistic regression (L1) | group EDA use list")]
+# average precision with and without the engineered features
 ap_use = {m: ft[(m, "group EDA use list")]["test_average_precision"] for m in SHORTLIST}
 ap_eng = {m: ft[(m, "use + engineered")]["test_average_precision"] for m in SHORTLIST}
 assert all(ap_eng[m] > ap_use[m] for m in SHORTLIST)   # the engineered features raise average precision for every model
@@ -1693,22 +1753,28 @@ Before running the comparison I set a rule for one follow-up, so that the result
 ```{python}
 #| label: window-runs
 
+# the feature set each model keeps after the feature comparison
 CHOSEN_SETS = {"logistic regression (L2)": "group EDA use list", "logistic regression (L1)": "group EDA use list",
                "explainable boosting machine": "group EDA use list", "XGBoost": "use + test"}
+# three training windows, each starting at a different fiscal year
 WINDOWS = {"FY2021 onward": 2021, "FY2014 onward": 2014, "FY1999 onward": 1999}
 
 def chosen_spec(m, train_start=2021):
     return {**SHORTLIST[m], "features": FEATURE_SETS[CHOSEN_SETS[m]], "train_start": train_start}
 
+# fit every model on every window
 window_runs = {
     (m, w): cached_nested(chosen_spec(m, start), SHORTLIST[m]["grid"])
     for m in SHORTLIST for w, start in WINDOWS.items()
 }
 ```
 
+The chunk below evaluates each model on each training window.
+
 ```{python}
 #| label: window-results
 
+# evaluate every model and window pair
 win_preds = {f"{m} | {w}": run[0] for (m, w), run in window_runs.items()}
 win_summary, win_bar_diffs, win_boots = evaluate_models(win_preds)
 win_with = test_scored
@@ -1718,6 +1784,7 @@ for name, p in win_preds.items():
 def win_row(g, name):
     return win_summary.filter((pl.col("group") == g) & (pl.col("ranking") == name)).row(0, named=True)
 
+# recall, training converters, and run time for each model and window
 win_table = pl.DataFrame([
     {"model": m, "window": w,
      "training_converters_FY2024_test": int(run[1].filter(pl.col("test_cohort") == 2024)["training_converters"][0]),
@@ -1734,10 +1801,14 @@ show(win_table.with_columns(pl.col("test_average_precision").round(3), pl.col("t
      caption="Shortlisted models trained on three windows: recall at 1,000 on the FY2022 to FY2024 test cohorts")
 ```
 
+The paired differences between windows:
+
 ```{python}
 #| label: window-effects
 
+# each longer window against each shorter one
 WINDOW_PAIRS = [("FY2014 onward", "FY2021 onward"), ("FY1999 onward", "FY2021 onward"), ("FY1999 onward", "FY2014 onward")]
+# paired differences in recall, overall and for never-major donors
 win_effect_rows = []
 for m in SHORTLIST:
     for a, b in WINDOW_PAIRS:
@@ -1753,22 +1824,27 @@ show(win_effects.with_columns(pl.exclude("model", "comparison").round(1)),
      caption="Paired differences between training windows in recall at 1,000, percentage points, with 95% intervals")
 ```
 
+This chunk gathers the ranges quoted in the text and checks the claims they support.
+
 ```{python}
 #| label: window-ranges
 
 pair_2014 = "FY2014 onward minus FY2021 onward"
 pair_1999 = "FY1999 onward minus FY2021 onward"
 pair_99_14 = "FY1999 onward minus FY2014 onward"
+# smallest and largest gain across the four models, for the text
 def gain_range(pair, col):
     vals = [we[(m, pair)][col] for m in SHORTLIST]
     return min(vals), max(vals)
 wd = {(r["group"], r["model"]): r for r in win_bar_diffs.filter(pl.col("versus") == "prior-year giving").iter_rows(named=True)}
+# claims made in the text, checked here so the render stops if they stop holding
 all_clear = all(wd[("all eligible", f"{m} | {w}")]["low"] > 0 for m in SHORTLIST for w in WINDOWS)
 never_2014_not_worse = all(wt[(m, "FY2014 onward")]["recall_never_major"] >= wt[(m, "FY2021 onward")]["recall_never_major"] for m in SHORTLIST)
 ap_2014_higher = all(wt[(m, "FY2014 onward")]["test_average_precision"] > wt[(m, "FY2021 onward")]["test_average_precision"] for m in SHORTLIST)
 assert all_clear and never_2014_not_worse and ap_2014_higher
 extra_converters = wt[("logistic regression (L2)", "FY1999 onward")]["training_converters_FY2024_test"] - wt[("logistic regression (L2)", "FY2014 onward")]["training_converters_FY2024_test"]
 
+# format a range of gains for the text
 def fmt_range(lo, hi):
     return f"{lo:.1f} to {hi:+.1f}" if hi > 0 else f"{lo:.1f} to 0"
 ```
@@ -1801,9 +1877,12 @@ def weighted_grid(m):
 weighted_runs = {m: cached_nested(chosen_spec(m, 1999), [], grid_by_cohort=weighted_grid(m)) for m in SHORTLIST}
 ```
 
+The chunk below evaluates the recency-weighted runs against the unweighted windows.
+
 ```{python}
 #| label: weighted-window-results
 
+# the weighted runs evaluated alongside the unweighted windows
 wtd_preds = {**win_preds, **{f"{m} | FY1999 weighted": run[0] for m, run in weighted_runs.items()}}
 wtd_summary, wtd_bar_diffs, wtd_boots = evaluate_models(wtd_preds)
 wtd_with = win_with
@@ -1813,6 +1892,7 @@ for m, run in weighted_runs.items():
 def wtd_row(g, name):
     return wtd_summary.filter((pl.col("group") == g) & (pl.col("ranking") == name)).row(0, named=True)
 
+# for each model: the half-life chosen in each test cohort, recall, and paired gains over each window
 wtd_rows = []
 for m, run in weighted_runs.items():
     name = f"{m} | FY1999 weighted"
@@ -1837,27 +1917,35 @@ show(wtd_table.select("model", "half_life_by_test_cohort", "recall_all", "recall
      caption="Recency-weighted FY1999 window: half-life chosen for each test cohort (FY2022 / FY2023 / FY2024) and recall at 1,000")
 ```
 
+The paired differences between the weighted window and each unweighted window:
+
 ```{python}
 #| label: weighted-window-effects
 
+# the weighted window minus each unweighted window, one row per model, window, and group
 wtd_effects = pl.DataFrame([
     {"model": m, "compared_with": w, "group": label,
      "gain": wr[m][f"{key}_vs_{w.split()[0]}"], "low": wr[m][f"{key}_vs_{w.split()[0]}_low"],
      "high": wr[m][f"{key}_vs_{w.split()[0]}_high"]}
     for m in SHORTLIST for w in WINDOWS for key, label in (("all", "all eligible"), ("never", "never major"))
 ])
+# any difference whose interval excludes zero
 wtd_excluding_zero = wtd_effects.filter((pl.col("low") > 0) | (pl.col("high") < 0))
 show(wtd_effects.with_columns(pl.col("gain", "low", "high").round(1)),
      caption="Recency-weighted FY1999 window minus each unweighted window: paired difference in recall at 1,000, percentage points")
 ```
 
+This chunk checks the claims made about the weighted window in the text below.
+
 ```{python}
 #| label: weighted-window-ranges
 
+# paired gains over the prior-year ranking for the weighted runs
 wtd_d = {(r["group"], r["model"]): r for r in wtd_bar_diffs.filter(pl.col("versus") == "prior-year giving").iter_rows(named=True)}
 wtd_clear_all = all(wtd_d[("all eligible", f"{m} | FY1999 weighted")]["low"] > 0 for m in SHORTLIST)
 wtd_clear_never = any(wtd_d[("never major", f"{m} | FY1999 weighted")]["low"] > 0 for m in SHORTLIST)
 assert wtd_clear_all and not wtd_clear_never and wtd_excluding_zero.height == 0
+# recall ranges quoted in the text
 wtd_recall = [wr[m]["recall_all"] for m in SHORTLIST]
 wtd_never = [wr[m]["recall_never_major"] for m in SHORTLIST]
 ```
@@ -1896,6 +1984,7 @@ def random_grid(options, n, seed=SEED):
     rng = np.random.default_rng(seed)
     return [full[i] for i in sorted(rng.choice(len(full), size=n, replace=False))]
 
+# full grids for the three smaller models; XGBoost gets 30 random settings from a much larger grid
 TUNE_GRIDS = {
     "logistic regression (L2)": product(C=[0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0], class_weight=BALANCED),
     "logistic regression (L1)": product(C=[0.003, 0.01, 0.03, 0.1, 0.3, 1.0], class_weight=BALANCED),
@@ -1956,28 +2045,37 @@ def cached_multi(spec, grid, **kw):
     return by_metric, tuning
 ```
 
+Each shortlisted model is now tuned on its full grid. One tuning pass records all four measures, so each measure's picks come from the same run.
+
 ```{python}
 #| label: tuning-runs
 
 tuned_runs = {m: cached_multi(chosen_spec(m, TUNE_START), TUNE_GRIDS[m]) for m in SHORTLIST}
 ```
 
+The chunk below evaluates the tuned models under each tuning measure on the test cohorts.
+
 ```{python}
 #| label: tuning-results
 
+# readable names for the four tuning measures
 MEASURE_LABELS = {"average_precision": "average precision", "roc_auc": "ROC AUC", "log_loss": "log loss",
                   "recall_top_3pct": "recall in top 3%"}
+# test-cohort scores for each model under each tuning measure, plus the light-grid FY2014 runs
 tune_preds = {f"{m} | tuned on {MEASURE_LABELS[k]}": by_metric[k][0]
               for m, (by_metric, _) in tuned_runs.items() for k in TUNING_METRICS}
 tune_preds |= {f"{m} | light grid": window_runs[(m, "FY2014 onward")][0] for m in SHORTLIST}
 tune_summary, tune_bar_diffs, tune_boots = evaluate_models(tune_preds)
+# one score column per run, for average precision
 tune_with = test_scored
 for name, p in tune_preds.items():
     tune_with = tune_with.join(p.rename({"score": f"score__{name}"}), on=["constituent_id", "t"], how="left")
 
+# summary row for one donor group and run
 def tune_row(g, name):
     return tune_summary.filter((pl.col("group") == g) & (pl.col("ranking") == name)).row(0, named=True)
 
+# for each model and measure: how often it picked the same setting as average precision, recall, and paired differences against the average precision picks
 tune_rows = []
 for m, (by_metric, tuning_tbl) in tuned_runs.items():
     ap_picks = by_metric["average_precision"][1]["chosen_params"].to_list()
@@ -2004,6 +2102,8 @@ show(tune_table.select("model", "tuning_measure", "same_pick_as_average_precisio
      caption="Fully tuned models by tuning measure: recall at 1,000 on the FY2022 to FY2024 test cohorts")
 ```
 
+Each measure's picks are then compared with the average precision picks of the same model:
+
 ```{python}
 #| label: tuning-measure-effects
 
@@ -2015,12 +2115,15 @@ show(measure_effects.with_columns(pl.exclude("model", "tuning_measure").round(1)
      caption="Each tuning measure's picks minus the average precision picks: paired difference in recall at 1,000, percentage points")
 ```
 
+This table shows how much the full tuning added over the light grid used earlier.
+
 ```{python}
 #| label: tuning-vs-light
 
 # information only (rule 2): the fully tuned models against the light-grid FY2014 versions, and against the bar
 full_vs_light = []
 for m in SHORTLIST:
+    # paired differences against the light-grid version and the prior-year ranking, overall and for never-major donors
     row = {"model": m}
     for g, label in (("all eligible", "all"), ("never major", "never")):
         d_ = paired_difference(tune_boots[g], f"{m} | tuned on average precision", f"{m} | light grid")
@@ -2032,23 +2135,29 @@ for m in SHORTLIST:
                 f"{label}_vs_prior_year_high": 100 * bar_["high"]}
     full_vs_light.append(row)
 full_vs_light = pl.DataFrame(full_vs_light)
+# lookups by model for the text
 fl = {r["model"]: r for r in full_vs_light.iter_rows(named=True)}
 show(full_vs_light.with_columns(pl.col("^.*_vs_.*$").round(1)), pct_cols=["all_recall", "never_recall"],
      caption="Fully tuned models (average precision picks) against their light-grid versions and the prior-year ranking, percentage points")
 ```
 
+The chunk below checks the tuning claims made in the text and gathers the numbers it quotes.
+
 ```{python}
 #| label: tuning-ranges
 
 assert measure_wins.height == 0   # rule 1: average precision stays the tuning measure
+# how often each other measure picked the same setting as average precision
 same_picks = [int(r["same_pick_as_average_precision"][0]) for r in tune_rows if r["tuning_measure"] != "average precision"]
 m_all = measure_effects["all_vs_ap"].to_list()
+# ranges quoted in the text
 light_all = [fl[m]["all_vs_light"] for m in SHORTLIST]
 tuned_all = [fl[m]["all_recall"] for m in SHORTLIST]
 tuned_never = [fl[m]["never_recall"] for m in SHORTLIST]
 tuned_gain = [fl[m]["all_vs_prior_year"] for m in SHORTLIST]
 assert all(fl[m]["all_vs_prior_year_low"] > 0 for m in SHORTLIST)
 assert not any(fl[m]["never_vs_prior_year_low"] > 0 for m in SHORTLIST)
+# the depths XGBoost's tuning chose, quoted in the text
 xgb_picks = tuned_runs["XGBoost"][0]["average_precision"][1]["chosen_params"].to_list()
 xgb_depths = [ast.literal_eval(p)["max_depth"] for p in xgb_picks]
 xgb_ap_light = test_average_precision("score__XGBoost | light grid", tune_with)
@@ -2085,6 +2194,7 @@ The rules were set before the comparison:
 ```{python}
 #| label: candidates
 
+# the average precision picks for each shortlisted model
 TUNED = {m: tuned_runs[m][0]["average_precision"][0] for m in SHORTLIST}
 
 def rank_average(preds_list, name):
@@ -2097,17 +2207,20 @@ def rank_average(preds_list, name):
         [pl.col(c).rank("average").over("t") / pl.len().over("t") for c in cols])).with_columns(pl.lit(name).alias("_"))\
         .drop("_")
 
+# two rank-average ensembles: all four models, and L1 with the boosting machine
 ENSEMBLES = {
     "ensemble: all four": rank_average(list(TUNED.values()), "ensemble: all four"),
     "ensemble: L1 + EBM": rank_average([TUNED["logistic regression (L1)"], TUNED["explainable boosting machine"]],
                                        "ensemble: L1 + EBM"),
 }
+# candidates from simplest to most complex; a later one has to beat the current choice to replace it
 SIMPLICITY_ORDER = ["logistic regression (L1)", "logistic regression (L2)", "explainable boosting machine", "XGBoost",
                     "ensemble: L1 + EBM", "ensemble: all four"]
 candidates = {**TUNED, **ENSEMBLES}
 assert set(candidates) == set(SIMPLICITY_ORDER)
 assert all(p.height == test_scored.height for p in candidates.values())   # every test donor is scored once
 
+# evaluate every candidate the same way as the screen
 cand_summary, cand_bar_diffs, cand_boots = evaluate_models(candidates)
 cand_with = test_scored
 for name, p in candidates.items():
@@ -2117,6 +2230,7 @@ def cand_row(g, name):
     return cand_summary.filter((pl.col("group") == g) & (pl.col("ranking") == name)).row(0, named=True)
 
 cd_ = {(r["group"], r["model"], r["versus"]): r for r in cand_bar_diffs.iter_rows(named=True)}
+# one row per candidate, in order of simplicity
 cand_table = pl.DataFrame([
     {"candidate": c,
      "recall_all": cand_row("all eligible", c)["recall"],
@@ -2135,6 +2249,8 @@ show(cand_table.with_columns(pl.col("gain_vs_prior_year", "gain_low", "gain_high
      caption="Candidates in order of simplicity: recall at 1,000 on the FY2022 to FY2024 test cohorts")
 ```
 
+The selection rules are applied below, one challenger at a time, starting from the simplest candidate.
+
 ```{python}
 #| label: selection
 
@@ -2144,6 +2260,7 @@ selection_log = []
 for challenger in SIMPLICITY_ORDER[1:]:
     d_all = paired_difference(cand_boots["all eligible"], challenger, current)
     d_never = paired_difference(cand_boots["never major"], challenger, current)
+    # a challenger wins if its gain is clear for one group and it is not clearly worse for the other
     wins = (d_all["low"] > 0 and d_never["high"] >= 0) or (d_never["low"] > 0 and d_all["high"] >= 0)
     selection_log.append({
         "challenger": challenger, "current_choice": current,
@@ -2153,15 +2270,19 @@ for challenger in SIMPLICITY_ORDER[1:]:
     })
     if wins:
         current = challenger
+# the candidate still standing at the end is the selected model
 SELECTED = current
 selection_log = pl.DataFrame(selection_log)
 show(selection_log.with_columns(pl.col("^.*_(gain|low|high)$").round(1)),
      caption="Selection, step by step: each challenger against the current choice, paired differences in recall at 1,000 (percentage points)")
 ```
 
+The run times of the tuned models, along with checks on the selection claims made below:
+
 ```{python}
 #| label: candidate-run-times
 
+# tuning, fitting, and scoring time for each tuned model
 run_time_rows = []
 for m in SHORTLIST:
     tm = tuned_runs[m][0]["average_precision"][1]
@@ -2175,6 +2296,7 @@ for m in SHORTLIST:
 run_times = pl.DataFrame(run_time_rows)
 rt_ = {r["model"]: r for r in run_times.iter_rows(named=True)}
 sel = {r["challenger"]: r for r in selection_log.iter_rows(named=True)}
+# claims made in the text, checked so the render stops if they change
 assert SELECTED == "logistic regression (L1)" and not selection_log["replaces_current"].any()
 assert cd_[("all eligible", SELECTED, "former major or $500")]["low"] > 0   # the selected model also clears the second bar
 assert len(set(cand_table["recall_never_major"].round(6).to_list())) == 1   # every candidate has the same never-major recall
@@ -2306,8 +2428,10 @@ def mean_average_precision(df, col):
     return float(np.mean([average_precision_score(d["y"].cast(pl.Int8).to_numpy(), d[col].to_numpy())
                           for d in df.partition_by("t")]))
 
+# the model and the two bars
 PERF_SPECS = {"model": "model_score", "prior-year giving": "prior_total", "former major or $500": "rule_former_or_500"}
 
+# recall, precision, lift, and paired gains for one setting, overall and for never-major donors
 def performance(setting, df, pred):
     d = df.join(pred.rename({"score": "model_score"}), on=["constituent_id", "t"], how="left")
     b_all, b_never = bootstrap(d, PERF_SPECS), bootstrap(d.filter(~pl.col("former_major")), PERF_SPECS)
@@ -2328,16 +2452,20 @@ def performance(setting, df, pred):
             "average_precision": mean_average_precision(d, "model_score"),
             "prior_year_average_precision": mean_average_precision(d, "prior_total")}
 
+# the FY2025 cohort, scored by the check model trained through FY2024
 fy25 = scored.filter(pl.col("t") == 2025)
 fy25_pred, fy25_seconds = score_with(check_model, fy25)
+# the same check model scored on the cohorts it was trained on
 in_sample = scored.filter(pl.col("t").is_between(TUNE_START, 2024))
 in_sample_pred, _ = score_with(check_model, in_sample)
 
+# the three settings side by side
 perf = pl.DataFrame([
     performance("in-sample (check model on its training cohorts)", in_sample, in_sample_pred),
     performance("out-of-sample (rolling test)", test_scored, TUNED[SELECTED]),
     performance("FY2025 check (held out until now)", fy25, fy25_pred),
 ])
+# lookups by setting for the text
 pf = {r["setting"].split(" (")[0]: r for r in perf.iter_rows(named=True)}
 show(perf.select("setting", "cohorts", "converters", "recall", "recall_low", "recall_high", "precision", "lift",
                  "prior_year_recall", "gain", "gain_low", "gain_high", "never_major_recall", "never_major_gain",
@@ -2346,6 +2474,8 @@ show(perf.select("setting", "cohorts", "converters", "recall", "recall_low", "re
      pct_cols=["recall", "recall_low", "recall_high", "precision", "prior_year_recall", "never_major_recall"],
      caption="Selected model: recall at 1,000 in-sample, out-of-sample, and on the FY2025 check, with the paired gain over the prior-year ranking in percentage points")
 ```
+
+The FY2025 cohort also allows one comparison with officer selection outside the test cohorts:
 
 ```{python}
 #| label: fy2025-no-contact
@@ -2369,6 +2499,7 @@ A list of 1,000 is the cultivation program's capacity, but PBS Utah could work a
 
 oos_df = test_scored.join(TUNED[SELECTED].rename({"score": "model_score"}), on=["constituent_id", "t"], how="left")
 size_rows = []
+# recall at four list sizes, overall and for never-major donors
 for k in (250, 500, 1000, 2000):
     for g, df in (("all eligible", oos_df), ("never major", oos_df.filter(~pl.col("former_major")))):
         b = bootstrap(df, {"model": "model_score", "prior-year giving": "prior_total"}, k=k)
@@ -2377,6 +2508,7 @@ for k in (250, 500, 1000, 2000):
                           "prior_year_recall": b["point"]["prior-year giving"][0], "model_precision": b["point"]["model"][1],
                           "gain": 100 * g_["difference"], "gain_low": 100 * g_["low"], "gain_high": 100 * g_["high"]})
 sizes = pl.DataFrame(size_rows)
+# lookups for the text
 sz = {(r["list_size"], r["group"]): r for r in sizes.iter_rows(named=True)}
 show(sizes.with_columns(pl.col("gain", "gain_low", "gain_high").round(1)),
      pct_cols=["model_recall", "prior_year_recall", "model_precision"], pct_digits=1,
@@ -2417,14 +2549,18 @@ show(cal_bands, pct_cols=["mean_predicted", "observed_rate"], pct_digits=2,
      caption="Calibration on the FY2022 to FY2024 test cohorts: predicted and observed next-year conversion by position in the ranking")
 ```
 
+The chart below plots each band's average predicted probability against its observed conversion rate.
+
 ```{python}
 #| label: calibration-plot
 #| fig-height: 4
 
+# keep the bands in ranking order on the chart
 cal_plot = cal_bands.with_columns(ranks=pl.col("ranks").cast(pl.Enum(cal_bands["ranks"].to_list()))).to_pandas()
 lim = (1e-4, 0.5)   # wide enough for the first hundred names, near 25%
 (
     ggplot(cal_plot, aes("mean_predicted", "observed_rate"))
+    # the dashed line marks perfect calibration
     + geom_abline(intercept=0, slope=1, color="#52514e", linetype="dashed")
     + geom_point(color="#2a78d6", size=3)
     + geom_text(aes(label="ranks"), nudge_y=0.12, size=8, color="#52514e")
@@ -2438,6 +2574,8 @@ lim = (1e-4, 0.5)   # wide enough for the first hundred names, near 25%
 ```
 
 ### What Drives the Score
+
+The final model is a logistic regression, so each input's weight can be read directly. The chunk below collects the weights, converts them to odds ratios, and marks the inputs the L1 penalty dropped.
 
 ```{python}
 #| label: drivers
@@ -2455,11 +2593,13 @@ def describe(name):
         desc = FEATURES[base][2]
     return f"Missing value for: {desc}" if name.startswith("missing: ") else desc
 
+# the final model's weights and the scale of each input
 coefs = final_model["estimator"].named_steps["logisticregression"].coef_[0]
 sds = final_model["estimator"].named_steps["standardscaler"].scale_
 names = input_names(final_model)
 assert len(names) == len(coefs) == len(sds)
 X_final, _ = design(frame.filter(pl.col("t").is_between(TUNE_START, 2025)), FINAL_SPEC["features"])
+# flag the 0/1 inputs; missing-value indicators are always 0/1
 binary = [bool(np.isin(col[~np.isnan(col)], [0, 1]).all()) for col in X_final.T] + [True] * (len(names) - X_final.shape[1])
 drivers = (
     pl.DataFrame({"input": names, "coefficient": coefs, "sd": sds, "binary": binary})
@@ -2477,30 +2617,37 @@ SHORT_NAMES = {"change_from_last_year": "the change from last year", "two_years_
                "years_since_first_gift": "years since the first gift", "legacy_gift_count": "the legacy gift count",
                "largest_gift_share": "the largest gift's share", "soft_before": "soft credits before FY t",
                "sustainer": "the sustainer flag", "missing: monthly_amount": "the missing monthly amount indicator"}
+# inputs the L1 penalty dropped, named for the text
 dropped = [r["input"] for r in drivers.iter_rows(named=True) if not r["in_model"]]
 dropped_text = ", ".join([SHORT_NAMES.get(i, i) for i in dropped if not i.startswith("gender_")]
                          + (["gender"] if any(i.startswith("gender_") for i in dropped) else []))
+# how many inputs the model kept, out of all of them
 n_active, n_inputs = int(drivers["in_model"].sum()), drivers.height
 show(drivers.select("input", "definition", "coefficient", "odds_ratio_per_sd", "odds_ratio_yes_vs_no", "in_model")
      .with_columns(pl.col("coefficient", "odds_ratio_per_sd", "odds_ratio_yes_vs_no").round(3)),
      caption="Final model coefficients per standard deviation of each input (dollar inputs log-transformed), with the odds ratio for yes against no on 0/1 inputs, largest first")
 ```
 
+The chart shows the weights of the inputs the model kept, from most negative to most positive.
+
 ```{python}
 #| label: drivers-plot
 #| fig-height: 4.5
 
+# short labels for the chart
 PLOT_LABELS = {"prior_total": "Giving in FY t", "largest_gift_t": "Largest gift in FY t", "prev_total": "Giving in FY t-1",
                "former_major": "Former major donor", "missing: soft_before": "Cohort before FY2022 (soft credits unknown)",
                "contacted": "Contacted by an officer (training only)", "years_last5": "Years given, last five",
                "legacy_years": "Legacy-era giving years", "age_at_t": "Age", "missing: monthly_amount": "No monthly amount (not a sustainer)",
                "held_out": "Held out of contact (training only)", "sustainer": "Sustainer", "monthly_amount": "Monthly sustainer amount"}
+# only the inputs the model kept, sorted by weight
 active = drivers.filter(pl.col("in_model")).sort("coefficient").with_columns(
     label=pl.col("input").replace_strict(PLOT_LABELS, default=pl.col("input")))
 active_pd = active.with_columns(label=pl.col("label").cast(pl.Enum(active["label"].to_list()))).to_pandas()
 (
     ggplot(active_pd, aes("coefficient", "label"))
     + geom_vline(xintercept=0, color="#52514e")
+    # a bar from zero to each weight
     + geom_segment(aes(x=0, xend="coefficient", y="label", yend="label"), color="#2a78d6", size=1)
     + geom_point(color="#2a78d6", size=2.5)
     + labs(x="Change in log-odds per standard deviation of the input", y="",
@@ -2508,6 +2655,8 @@ active_pd = active.with_columns(label=pl.col("label").cast(pl.Enum(active["label
     + theme(panel_grid_major_y=element_blank(), figure_size=(8, 4.5))
 )
 ```
+
+To show how one score is built, the chunk below breaks down the score of the top-ranked never-major donor in the FY2025 check.
 
 ```{python}
 #| label: donor-example
@@ -2522,23 +2671,31 @@ def contributions(fitted, df):
 # the never-major donor ranked highest in the FY2025 check, scored by the check model
 top_never = fy25_df.filter(~pl.col("former_major")).sort("model_score", descending=True).head(1)
 contrib, intercept = contributions(check_model, fy25.join(top_never.select("constituent_id", "t"), on=["constituent_id", "t"]))
+# the six largest contributions, positive or negative
 example = (
     pl.DataFrame({"input": input_names(check_model), "contribution": contrib[0]})
     .filter(pl.col("contribution").abs() > 1e-6).sort(pl.col("contribution").abs(), descending=True).head(6)
 )
+# where this donor ranked in the FY2025 check
 example_rank = int(fy25_df.with_columns(r=pl.col("model_score").rank("ordinal", descending=True))
                    .join(top_never.select("constituent_id"), on="constituent_id")["r"][0])
+# the donor's inputs, quoted in the text
 example_vals = fy25.join(top_never.select("constituent_id", "t"), on=["constituent_id", "t"]).row(0, named=True)
 show(example.with_columns(pl.col("contribution").round(2)),
      caption="The largest contributions to one donor's score: the top-ranked never-major donor in the FY2025 check")
 ```
 
+This chunk checks the performance claims made in the text below.
+
 ```{python}
 #| label: performance-checks
 
+# the three settings, for the text
 ins, oos_r, chk = pf["in-sample"], pf["out-of-sample"], pf["FY2025 check"]
+# claims made in the text: the gain holds out of sample, the FY2025 check beats the rule, and no recalibration is needed
 assert oos_r["gain_low"] > 0 and chk["gain_vs_rule_low"] > 0 and not NEEDS_RECALIBRATION
 assert all(sz[(k, "all eligible")]["gain_low"] > 0 for k in (250, 500, 1000)) and sz[(2000, "all eligible")]["gain_high"] > 0
+# calibration bands quoted in the text
 top_band, mid_band = cal_bands.row(0, named=True), cal_bands.filter(pl.col("ranks") == "2,001 to 5,000").row(0, named=True)
 band_101 = cal_bands.filter(pl.col("ranks") == "101 to 250").row(0, named=True)
 ```
@@ -2582,11 +2739,15 @@ pre_program_run = cached_nested(FINAL_SPEC, FINAL_GRID, test_cohorts=PRE_PROGRAM
 assert not frame.filter(pl.col("t").is_between(TUNE_START, max(PRE_PROGRAM)))["selected"].any()
 ```
 
+The chunk below scores the selected model and its sensitivity variants on four donor pools.
+
 ```{python}
 #| label: release-note-results
 
+# the selected model and its variants from the sensitivity runs
 SENS_MODELS = {"selected model": TUNED[SELECTED],
                **{f"selected model {k}": run[0] for k, run in sensitivity_runs.items()}}
+# the donor pools each variant is scored on
 SENS_POOLS = {
     "all eligible": test_scored,
     "never major": test_never,
@@ -2594,6 +2755,7 @@ SENS_POOLS = {
     "not selected for cultivation": test_scored.filter(~pl.col("selected")),
 }
 
+# bootstrap every model and both bars on one pool
 def pool_boot(df, preds):
     for name, p in preds.items():
         df = df.join(p.rename({"score": f"score__{name}"}), on=["constituent_id", "t"], how="left")
@@ -2610,6 +2772,7 @@ for pool, df in SENS_POOLS.items():
                           "gain": 100 * d_["difference"], "gain_low": 100 * d_["low"], "gain_high": 100 * d_["high"]})
 sensitivity = pl.DataFrame(sens_rows)
 sv = {(r["pool"], r["model"]): r for r in sensitivity.iter_rows(named=True)}
+# the effect of dropping the contact flags, and of dropping age
 flag_effect = paired_difference(sens_boots["all eligible"], "selected model without contact flags", "selected model")
 age_effect = paired_difference(sens_boots["all eligible"], "selected model without age", "selected model")
 show(sensitivity.with_columns(pl.col("converters").round(0), pl.col("gain", "gain_low", "gain_high").round(1)),
@@ -2617,12 +2780,16 @@ show(sensitivity.with_columns(pl.col("converters").round(0), pl.col("gain", "gai
      caption="Sensitivity checks on the FY2022 to FY2024 test cohorts: recall at 1,000 and the paired gain over the prior-year ranking (percentage points)")
 ```
 
+The same model is then tested on the four cohorts before the cultivation program started:
+
 ```{python}
 #| label: pre-program-results
 
+# the FY2018 to FY2021 cohorts with their rolling-test scores
 pre_df = scored.filter(pl.col("t").is_in(PRE_PROGRAM)).join(
     pre_program_run[0].rename({"score": "model_score"}), on=["constituent_id", "t"], how="left")
 pre_rows = []
+# overall and for never-major donors, against both bars
 for g, df in (("all eligible", pre_df), ("never major", pre_df.filter(~pl.col("former_major")))):
     b = bootstrap(df, {"model": "model_score", "prior-year giving": "prior_total", "former major or $500": "rule_former_or_500"})
     d_ = paired_difference(b, "model", "prior-year giving")
@@ -2637,6 +2804,8 @@ show(pre_program.with_columns(pl.col("^gain.*$").round(1)), pct_cols=["model_rec
      caption="Test on the FY2018 to FY2021 cohorts, before the cultivation program: recall at 1,000 and paired gains (percentage points)")
 ```
 
+This chunk checks the claims made in the release notes below.
+
 ```{python}
 #| label: release-note-checks
 
@@ -2646,6 +2815,7 @@ assert flag_effect["low"] == flag_effect["high"] == 0          # the contact fla
 assert pre_all["gain_low"] > 0 and pre_never["gain_low"] < 0     # clears before the program, but not for never-major donors
 assert ns_["gain_low"] < 0 and age_effect["low"] >= 0 and pre_all["gain_vs_rule_low"] > 0
 assert pre_all["gain"] < 0.5 * oos_r["gain"]                     # "less than half the size"
+# share of test converters who had been selected for cultivation, quoted in the text
 sel_share = float(test_scored.filter(pl.col("y") == 1)["selected"].mean())
 ```
 
@@ -2677,11 +2847,14 @@ The four shortlisted models are refit on each outcome with their chosen feature 
 ```{python}
 #| label: long-runs
 
+# longer outcomes need more history, so training starts in FY1999
 LONG_START = 1999
+# test and check cohorts for each outcome; a cohort's full window has to end inside the data
 LONG = {
     "within 3 years": {"target": "y_3yr", "window": 3, "test": [2021, 2022], "check": 2023},
     "within 5 years": {"target": "y_5yr", "window": 5, "test": [2016, 2017, 2018, 2019, 2020], "check": 2021},
 }
+# fit every shortlisted model on each longer outcome
 long_runs = {
     (o, m): cached_nested(chosen_spec(m, LONG_START), SHORTLIST[m]["grid"],
                           target=cfg["target"], window=cfg["window"], test_cohorts=cfg["test"])
@@ -2689,15 +2862,19 @@ long_runs = {
 }
 ```
 
+The chunk below evaluates each model on the longer outcomes and applies the same selection rule, starting from the 12 month model.
+
 ```{python}
 #| label: long-results
 
+# the two bars for the longer outcomes
 LONG_BARS = {"prior-year giving": "prior_total", "former major or $500": "rule_former_or_500"}
 
 def long_frame(cfg, cohorts):
     # donor-years in the given cohorts with the longer outcome as y
     return scored.filter(pl.col("t").is_in(cohorts)).with_columns(y=pl.col(cfg["target"]), w=pl.lit(1.0))
 
+# results and selection steps for each outcome
 long_rows, long_boots, long_choice, long_selection = [], {}, {}, []
 for o, cfg in LONG.items():
     df = long_frame(cfg, cfg["test"])
@@ -2729,11 +2906,14 @@ for o, cfg in LONG.items():
     long_choice[o] = current
 long_table = pl.DataFrame(long_rows)
 long_selection = pl.DataFrame(long_selection)
+# lookups for the text
 lg = {(r["outcome"], r["ranking"]): r for r in long_table.iter_rows(named=True)}
 show(long_table.with_columns(pl.col("^.*_(gain|low|high)$").round(1)),
      pct_cols=["recall_all", "recall_never_major"],
      caption="Longer outcomes: recall at 1,000 on the test cohorts, with the paired gain over the prior-year ranking in percentage points")
 ```
+
+The selection steps for each longer outcome:
 
 ```{python}
 #| label: long-selection
@@ -2741,6 +2921,8 @@ show(long_table.with_columns(pl.col("^.*_(gain|low|high)$").round(1)),
 show(long_selection.with_columns(pl.col("^.*_(gain|low|high)$").round(1)),
      caption="Model choice for the longer outcomes, step by step: each challenger against the current choice, paired differences in recall at 1,000 (percentage points)")
 ```
+
+Each outcome also has a labeled check cohort, scored with the chosen model:
 
 ```{python}
 #| label: long-checks
@@ -2751,6 +2933,7 @@ long_checks = {
                      target=cfg["target"], window=cfg["window"], test_cohorts=[cfg["check"]])
     for o, cfg in LONG.items()
 }
+# recall and paired gain over the prior-year ranking on each check cohort
 long_check_rows = []
 for o, cfg in LONG.items():
     df = long_frame(cfg, [cfg["check"]]).join(long_checks[o][0].rename({"score": "model_score"}), on=["constituent_id", "t"], how="left")
@@ -2766,17 +2949,23 @@ show(long_check_table.with_columns(pl.col("gain", "gain_low", "gain_high").round
      caption="Labeled checks for the longer outcomes, using the model reported for each, reported only")
 ```
 
+This chunk checks the claims about the longer outcomes made in the text below.
+
 ```{python}
 #| label: long-ranges
 
+# short names for the two outcomes and their chosen models
 o3, o5 = "within 3 years", "within 5 years"
 m3, m5 = long_choice[o3], long_choice[o5]
 assert m3 == SELECTED and m5 == "explainable boosting machine"
 r3, r5 = lg[(o3, m3)], lg[(o5, m5)]
 r5_l1 = lg[(o5, SELECTED)]
+# each chosen model against the second bar
 rule3 = paired_difference(long_boots[o3]["all eligible"], m3, "former major or $500")
 rule5 = paired_difference(long_boots[o5]["all eligible"], m5, "former major or $500")
+# the step where the boosting machine replaced L1 for the 5 year outcome
 sw = long_selection.filter((pl.col("outcome") == o5) & pl.col("replaces_current")).row(0, named=True)
+# claims made in the text, checked so the render stops if they change
 assert r3["all_low"] > 0 and r5["all_low"] > 0 and r5["never_low"] > 0 and not r3["never_low"] > 0
 assert rule3["low"] > 0 and rule5["low"] > 0 and all(lc[o]["gain_low"] > 0 for o in LONG)
 ```
@@ -2800,11 +2989,14 @@ They are scored by exact accuracy and by accuracy within one tier. With only thr
 ```{python}
 #| label: tier-data
 
+# the three tiers a converter can reach
 TIER_NAMES = ["$1,200", "$2,000", "$5,000+"]
+# giving in the conversion year; donors who only reach $1,200 with a spouse count the couple's combined giving
 conversion_giving = person_years.select(
     "constituent_id", t=pl.col("fy") - 1,
     conversion_total=pl.when(pl.col("major_combined_only")).then(pl.col("total") + pl.col("spouse_total")).otherwise(pl.col("total")),
 )
+# every 12 month converter and the tier they reached
 converters = (
     frame.filter(pl.col("y_12m"))
     .join(conversion_giving, on=["constituent_id", "t"], how="left")
@@ -2812,6 +3004,7 @@ converters = (
     .with_columns(tier_code=pl.col("tier").to_physical().cast(pl.Int64))
 )
 assert converters["conversion_total"].null_count() == 0 and (converters["conversion_total"] >= 1200).all()
+# converters by tier, training years against test years
 tier_counts = (converters.filter(pl.col("t").is_between(TUNE_START, 2024))
                .group_by(cohorts_=pl.when(pl.col("t") < 2022).then(pl.lit("training, FY2014 to FY2021"))
                          .otherwise(pl.lit("test, FY2022 to FY2024")), tier=pl.col("tier"))
@@ -2819,6 +3012,8 @@ tier_counts = (converters.filter(pl.col("t").is_between(TUNE_START, 2024))
                .select("converters", *TIER_NAMES).sort("converters", descending=True))
 show(tier_counts, caption="Tier reached in the conversion year by 12 month converters")
 ```
+
+Three approaches predict a converter's tier: a rule based on FY t giving, a multinomial logistic regression, and an ordinal logistic regression. Each is trained on earlier converters and tested on each test cohort's converters.
 
 ```{python}
 #| label: tier-models
@@ -2851,8 +3046,10 @@ def ordinal(train, test):
     res = OrderedModel(train["tier_code"].to_numpy(), X, distr="logit").fit(method="bfgs", disp=False, maxiter=2000)
     return res.model.predict(res.params, exog=X_test).argmax(axis=1)
 
+# simplest approach first
 TIER_APPROACHES = {"giving band rule": band_rule, "multinomial logistic regression": multinomial,
                    "ordinal logistic regression": ordinal}
+# train on earlier converters, then predict each test cohort's converters
 tier_parts = []
 for T in TEST_COHORTS:
     train = converters.filter(pl.col("t").is_between(TUNE_START, T - 1))
@@ -2862,6 +3059,8 @@ for T in TEST_COHORTS:
 tier_preds = pl.concat(tier_parts)
 assert tier_preds.height == int(test_scored["y"].sum())
 ```
+
+The chunk below scores each approach on the test converters.
 
 ```{python}
 #| label: tier-results
@@ -2879,8 +3078,10 @@ def tier_bootstrap(df, cols, reps=REPS, seed=SEED):
             draws[c][r] = (hits[c] * mult).sum() / mult.sum()
     return {c: hits[c].mean() for c in cols}, draws
 
+# accuracy with couple-clustered intervals, paired across approaches
 approaches = list(TIER_APPROACHES)
 tier_point, tier_draws = tier_bootstrap(tier_preds, approaches)
+# exact accuracy, accuracy within one tier, and the gain over the giving band rule
 tier_rows = []
 for a in approaches:
     within_one = float(((tier_preds[a] - tier_preds["tier_code"]).abs() <= 1).mean())
@@ -2895,6 +3096,7 @@ for a in approaches:
     })
 tier_table = pl.DataFrame(tier_rows)
 tt = {r["approach"]: r for r in tier_table.iter_rows(named=True)}
+# a more complex approach replaces the rule only if it wins on paired draws
 TIER_CHOICE = "giving band rule"
 for a in approaches[1:]:   # simplest first; a more complex approach must win on paired draws
     if tt[a]["gain_low"] > 0 and tt[a]["exact_accuracy"] > tt[TIER_CHOICE]["exact_accuracy"]:
@@ -2904,14 +3106,19 @@ show(tier_table.with_columns(pl.col("gain_vs_rule", "gain_low", "gain_high").rou
      caption="Tier predictions for the FY2022 to FY2024 test converters")
 ```
 
+This chunk gathers the tier shares quoted in the text below.
+
 ```{python}
 #| label: tier-checks
 
 assert TIER_CHOICE == "giving band rule"
 tier_test = converters.filter(pl.col("t").is_in(TEST_COHORTS))
+# share of test converters in each tier
 tier_share = {name: float((tier_test["tier"] == name).mean()) for name in TIER_NAMES}
 tier_train = converters.filter(pl.col("t").is_between(TUNE_START, 2021))
+# the same shares in the training years
 tier_share_train = {name: float((tier_train["tier"] == name).mean()) for name in TIER_NAMES}
+# never-major converters, quoted in the text
 nv_tier = tier_preds.filter(~pl.col("former_major"))
 ```
 
@@ -2924,6 +3131,8 @@ The practical reading is that whether a new major donor gives $1,200 or $2,000 i
 The model beats the benchmark. This section asks the business question: is that enough to help PBS Utah close a gap of about $2 million a year, and what would staff actually work from?
 
 ### What the List Is Worth
+
+The chunk below turns recall into converters and dollars per year.
 
 ```{python}
 #| label: business-value
@@ -2938,10 +3147,13 @@ found_25 = {"selected model": chk["recall"] * chk["converters"], "prior-year giv
 
 # what converters give in the conversion year, and whether they stay major a year later
 test_conv = converters.filter(pl.col("t").is_in(TEST_COHORTS))
+# average and median conversion-year giving, and the average increase over FY t
 mean_conv_total = float(test_conv["conversion_total"].mean())
 median_conv_total = float(test_conv["conversion_total"].median())
 mean_increase = float((test_conv["conversion_total"] - test_conv["prior_total"]).mean())
+# major again in the year after conversion
 next_major = person_years.filter(pl.col("major")).select("constituent_id", t=pl.col("fy") - 2, major_after=pl.lit(True))
+# share of converters still major the year after
 stay = (converters.filter(pl.col("t").is_between(TUNE_START, 2024))
         .join(next_major, on=["constituent_id", "t"], how="left")["major_after"].fill_null(False).mean())
 
@@ -2952,17 +3164,22 @@ for name in ("selected model", "prior-year giving"):
                        "increase_over_FY_t_per_year": found[name] * mean_increase})
 value = pl.DataFrame(value_rows)
 gain_per_year = found["selected model"] - found["prior-year giving"]
+# the yearly shortfall PBS Utah expects after federal funding ended
 GAP = 2_000_000
 show(value.with_columns(pl.col("converters_per_year_test", "converters_FY2025").round(1),
                         pl.col("conversion_year_giving_per_year", "increase_over_FY_t_per_year").round(0)),
      caption="Converters on a list of 1,000 and their conversion-year giving, per year (test cohort average) and in FY2025")
 ```
 
+This chunk computes the dollar figures quoted in the text below.
+
 ```{python}
 #| label: business-value-ranges
 
 l250 = sz[(250, "all eligible")]
+# conversion-year giving from the model's list as a share of the shortfall
 conv_value_share = value.filter(pl.col("ranking") == "selected model")["conversion_year_giving_per_year"][0] / GAP
+# dollar value of the model's extra converters
 gain_value = gain_per_year * mean_conv_total
 # a perfect list would hold every converter: the ceiling on what ranking the eligible pool can deliver
 perfect_value = oos_r["converters"] / per_year * mean_conv_total
@@ -2986,27 +3203,35 @@ Former major donors stay in both segments and are flagged, since staff may alrea
 ```{python}
 #| label: fy2026-cohort
 
+# the queue is built for the FY2026 cohort
 LIST_FY = 2026
+# anyone who was major before FY2026
 earlier_majors = person_years.filter(pl.col("major") & (pl.col("fy") < LIST_FY))["constituent_id"].implode()
+# FY2026 donors who were not major that year
 queue = (
     person_years.filter((pl.col("fy") == LIST_FY) & ~pl.col("major"))
     .select("constituent_id", "couple_id", t=pl.lit(LIST_FY, dtype=pl.Int32), prior_total=pl.col("total"))
     .with_columns(former_major=pl.col("constituent_id").is_in(earlier_majors))
 )
+# the same feature steps as the training data
 for step in (add_base_features, add_era_consistent, add_engineered):
     queue = step(queue, clean, person_years)
 queue = fill_known_zeros(queue)
 assert queue["constituent_id"].is_unique().all() and all(f in queue.columns for f in FEATURES)
 ```
 
+The 12 month model is already fit. The chunk below fits the 3 year and 5 year models on all their labeled cohorts and scores the FY2026 donors with all three.
+
 ```{python}
 #| label: queue-models
 
+# final 3 year and 5 year models, each trained on every cohort with a complete outcome
 three_year_model = fit_final(2023, spec=chosen_spec(SELECTED, LONG_START), grid=SHORTLIST[SELECTED]["grid"],
                              target="y_3yr", train_start=LONG_START)
 five_year_model = fit_final(2021, spec=chosen_spec("explainable boosting machine", LONG_START),
                             grid=SHORTLIST["explainable boosting machine"]["grid"], target="y_5yr", train_start=LONG_START)
 
+# score the FY2026 donors with one fitted model
 def score_queue(fitted):
     X, _ = design(scoring_view(queue), fitted["features"])
     return predict_score(fitted["estimator"], X)
@@ -3018,10 +3243,14 @@ queue = queue.with_columns(
 )
 ```
 
+The chunk below builds the working queue in two segments, lists each donor's top reasons, and saves the queue to the outputs folder.
+
 ```{python}
 #| label: working-queue
 
+# segment sizes: the top 1,000 by 12 month probability, then 2,000 more by 5 year probability
 IMMEDIATE, NURTURE = 1000, 2000
+# readable labels for the driver text
 LABELS = {**PLOT_LABELS, **{k: v.removeprefix("the ").capitalize() for k, v in SHORT_NAMES.items()},
           "gender_Female": "Gender: female", "gender_Male": "Gender: male", "gender_Unknown": "Gender: unknown"}
 
@@ -3051,6 +3280,7 @@ X_n, cols_n = design(scoring_view(nurture), five_year_model["features"])
 term_names = [" & ".join(label(cols_n[int(part.split("_")[1])]) for part in term.split(" & ")) for term in ebm.term_names_]
 nur_drivers = top_drivers(term_names, ebm.eval_terms(X_n))
 
+# the tier mix among test converters, attached to every row
 tier_mix = " / ".join(f"{pct(tier_share[n], 0)} {n}" for n in TIER_NAMES)
 QUEUE_COLS = ["segment", "segment_rank", "constituent_id", "prob_12m", "prob_3yr", "prob_5yr", "both_models_agree",
               "fy2026_giving", "former_major", "first_year_donor", "top_drivers"]
@@ -3066,14 +3296,18 @@ assert working_queue.height == IMMEDIATE + NURTURE and working_queue["constituen
 # alignment check: former major status can only be a reason for donors who are former major donors
 assert not working_queue.filter(~pl.col("former_major") & pl.col("top_drivers").str.contains("Former major donor")).height
 
+# save the queue as a CSV for staff
 OUTPUT_DIR = Path("outputs")
 OUTPUT_DIR.mkdir(exist_ok=True)
 working_queue.with_columns(expected_tier_if_converts=pl.lit(tier_mix)).write_csv(OUTPUT_DIR / "working_queue_FY2026.csv")
 ```
 
+A summary of the two segments:
+
 ```{python}
 #| label: queue-summary
 
+# size, former-major share, giving, and average probabilities for each segment
 seg_summary = (
     working_queue.group_by("segment")
     .agg(donors=pl.len(), former_major=pl.col("former_major").mean(), first_year_donors=pl.col("first_year_donor").mean(),
@@ -3086,6 +3320,8 @@ show(seg_summary, pct_cols=["former_major", "first_year_donors", "mean_prob_12m"
      caption="The FY2026 working queue by segment")
 ```
 
+The first eight donors in each segment:
+
 ```{python}
 #| label: queue-preview
 
@@ -3094,16 +3330,20 @@ preview = working_queue.group_by("segment", maintain_order=True).head(8).with_co
 show(preview, caption=f"The first eight donors in each segment of the FY2026 working queue (expected tier if a donor converts: {tier_mix})")
 ```
 
+This chunk gathers the queue figures quoted in the text below.
+
 ```{python}
 #| label: queue-ranges
 
 imm, nur = sg["Immediate priority"], sg["Long-term nurture"]
+# expected converters in the immediate segment: the sum of their 12 month probabilities
 expected_imm = float(working_queue.filter(pl.col("segment") == "Immediate priority")["prob_12m"].sum())
 
 def driver_counts(segment):
     # how many donors in a segment list each driver
     return (working_queue.filter(pl.col("segment") == segment).select(pl.col("top_drivers").str.split("; "))
             .explode("top_drivers").group_by("top_drivers").len().sort("len", descending=True))
+# most common drivers in the nurture segment, leaving out FY t giving
 nur_counts = driver_counts("Long-term nurture").filter(pl.col("top_drivers") != "Giving in FY t")
 nur_top = [(("" if r["top_drivers"] == "Age" else "the ") + r["top_drivers"].lower(), r["len"])
            for r in nur_counts.head(3).iter_rows(named=True)]
@@ -3135,8 +3375,10 @@ The setup mirrors the conversion model. Each row is a major donor at the end of 
 ```{python}
 #| label: retention-data
 
+# each person's giving and major status in the following year
 next_year = person_years.select("constituent_id", t=pl.col("fy") - 1, next_total="total", next_major="major")
 major_years = person_years.filter(pl.col("major")).select("constituent_id", major_fy=pl.col("fy"))
+# one row per major donor-year from FY1999 to FY2025
 retention = person_years.filter(pl.col("major") & pl.col("fy").is_between(1999, 2025)).select(
     "constituent_id", "couple_id", t=pl.col("fy").cast(pl.Int32), prior_total="total")
 # former major: also major in some earlier year
@@ -3150,6 +3392,7 @@ retention = (
     fill_known_zeros(retention)
     .join(next_year, on=["constituent_id", "t"], how="left")
     .with_columns(next_total=pl.col("next_total").fill_null(0.0), next_major=pl.col("next_major").fill_null(False))
+    # dropping means falling below $1,200 the next year; decline is the dollars lost, floored at zero
     .with_columns(y_drop=~pl.col("next_major"),
                   decline=pl.max_horizontal(pl.col("prior_total") - pl.col("next_total"), pl.lit(0.0)),
                   closest_to_line=-pl.col("prior_total"),   # benchmark: the lowest givers among major donors first
@@ -3158,10 +3401,13 @@ retention = (
 )
 assert retention.select("constituent_id", "t").is_unique().all()
 
+# the group EDA use list without training-only flags or age, plus two major-donor history features
 RETENTION_FEATURES = [f for f in FEATURE_SETS["group EDA use list"] if f not in (*TRAINING_ONLY, "age_at_t")] + [
     "major_years_before", "years_since_last_major"]
+# the same model form as the selected conversion model
 RETENTION_SPEC = {**SHORTLIST[SELECTED], "name": "major donor retention (L1)", "features": RETENTION_FEATURES,
                   "train_start": TUNE_START}
+# per year: major donors, how many dropped, how many still gave something, and the dollars
 retention_counts = (retention.filter(pl.col("t") >= TUNE_START).group_by("t")
                     .agg(major_donors=pl.len(), dropped=pl.col("y_drop").sum(), still_give=(pl.col("y_drop") & (pl.col("next_total") > 0)).sum(),
                          stopped=(pl.col("next_total") == 0).sum(), giving=pl.col("prior_total").sum(), decline=pl.col("decline").sum())
@@ -3171,9 +3417,12 @@ show(retention_counts.with_columns(pl.col("giving", "decline").round(0)),
      caption="Major donors each year, how many fell below $1,200 the next year, and the dollars they gave and lost")
 ```
 
+The chunk below fits the retention model with the same rolling test and compares it with two simple benchmarks: the major donors closest to $1,200, and new major donors.
+
 ```{python}
 #| label: retention-model
 
+# rolling test on FY2022 to FY2024, plus the FY2025 check
 retention_run = cached_nested(RETENTION_SPEC, FINAL_GRID, data=retention, target="y_drop")
 retention_check = cached_nested(RETENTION_SPEC, FINAL_GRID, data=retention, target="y_drop", test_cohorts=[2025])
 
@@ -3206,6 +3455,7 @@ def retention_eval(cohorts, preds, reps=REPS, seed=SEED):
             out[k] = (auc, top_drop / (w * y).sum(), top_loss / (w * loss).sum())
         return out
 
+    # point estimates first, then couple-clustered draws
     point = measures(np.ones(len(y)))
     draws = {k: [] for k in s}
     for _ in range(reps):
@@ -3223,6 +3473,7 @@ def retention_eval(cohorts, preds, reps=REPS, seed=SEED):
                      "droppers_in_top_quarter": point[k][1], "lost_dollars_in_top_quarter": point[k][2]})
     return pl.DataFrame(rows)
 
+# test cohorts and the FY2025 check
 ret_test = retention_eval(TEST_COHORTS, retention_run[0])
 ret_check = retention_eval([2025], retention_check[0])
 rt = {r["ranking"]: r for r in ret_test.iter_rows(named=True)}
@@ -3234,6 +3485,8 @@ show(pl.concat([ret_test.with_columns(cohorts=pl.lit("FY2022 to FY2024")), ret_c
      pct_cols=["droppers_in_top_quarter", "lost_dollars_in_top_quarter"],
      caption="Ranking major donors by risk of falling below $1,200 the next year")
 ```
+
+The final retention model then ranks the FY2026 major donors by their risk of dropping below $1,200 in FY2027.
 
 ```{python}
 #| label: retention-list
@@ -3249,11 +3502,13 @@ for step in (add_base_features, add_era_consistent, add_engineered):
     risk_rows = step(risk_rows, clean, person_years)
 risk_rows = fill_known_zeros(risk_rows)
 
+# final retention model, trained on every labeled year
 retention_model = fit_final(2025, spec=RETENTION_SPEC, grid=FINAL_GRID, target="y_drop", train_start=TUNE_START, data=retention)
 X_risk, _ = design(risk_rows, RETENTION_FEATURES)
 # share of a year's giving that donors who dropped below $1,200 lost, on average, in the training years
 dropped_train = retention.filter(pl.col("t").is_between(TUNE_START, 2025) & pl.col("y_drop"))
 share_lost = float((dropped_train["decline"] / dropped_train["prior_total"]).mean())
+# rank current major donors by risk; dollars at risk is the probability times the average share lost times FY2026 giving
 risk_list = (
     risk_rows.with_columns(drop_probability=pl.Series(predict_score(retention_model["estimator"], X_risk)))
     .with_columns(dollars_at_risk=pl.col("drop_probability") * share_lost * pl.col("prior_total"),
@@ -3263,17 +3518,21 @@ risk_list = (
     .select("risk_rank", "constituent_id", "drop_probability", fy2026_giving="prior_total", dollars_at_risk="dollars_at_risk",
             new_major_donor="new_major_donor", earlier_major_years="major_years_before", sustainer="sustainer")
 )
+# save the full list for staff
 risk_list.write_csv(OUTPUT_DIR / "major_donor_risk_FY2026.csv")
 top_q = risk_list.head(round(RET_K * risk_list.height))
 show(risk_list.head(10).with_columns(pl.col("drop_probability").round(2), pl.col("dollars_at_risk").round(0)),
      caption="The ten FY2026 major donors most at risk of falling below $1,200 in FY2027")
 ```
 
+This chunk checks the retention claims and computes the figures quoted in the text below.
+
 ```{python}
 #| label: retention-checks
 
 assert rt["model"]["auc_gain_low"] > 0                       # beats the closest-to-the-line benchmark on paired draws
 assert rt["model"]["auc"] > rt["new major donor"]["auc"]     # and edges the new-major rule, though not on paired draws
+# rates quoted in the text, FY2021 to FY2025
 drop_rate = float(rc["dropped"].sum() / rc["major_donors"].sum())
 mean_decline = float(rc["decline"].mean())
 kept_giving = float(rc["still_give"].sum() / rc["dropped"].sum())
@@ -3294,14 +3553,18 @@ As with conversion, this shows that the method works on this data. Retention is 
 
 ### Summary of Results
 
+The table below collects the main results from every section.
+
 ```{python}
 #| label: results-summary
 
+# one row of the summary table
 def result_row(outcome, setting, model, recall, prior, gain, low, high, never=None, never_prior=None):
     return {"outcome": outcome, "setting": setting, "model": model, "recall_at_1000": recall, "prior_year_ranking": prior,
             "gain": gain, "gain_low": low, "gain_high": high, "clears_bar": low > 0,
             "never_major_recall": never, "never_major_prior_year": never_prior}
 
+# every headline result in one table
 results = pl.DataFrame([
     result_row("12 months", "in-sample, FY2014 to FY2024", SELECTED, ins["recall"], ins["prior_year_recall"],
                ins["gain"], ins["gain_low"], ins["gain_high"], ins["never_major_recall"], ins["never_major_prior_year"]),
@@ -3324,6 +3587,7 @@ results = pl.DataFrame([
 ])
 # every labeled check clears the bar except the 12 month FY2025 check, as the text says
 checks_clear = results.filter(pl.col("setting").str.ends_with("check")).select("outcome", "clears_bar").rows()
+# retention results for the test cohorts and the FY2025 check
 retention_summary = pl.DataFrame([
     {"setting": s, "major_donors": r["model"]["major_donors"], "dropped": r["model"]["dropped"], "model_auc": r["model"]["auc"],
      "closest_to_line_auc": r["closest to the $1,200 line"]["auc"], "new_major_rule_auc": r["new major donor"]["auc"],
@@ -3331,12 +3595,15 @@ retention_summary = pl.DataFrame([
     for s, r in (("test, FY2022 to FY2024", rt), ("FY2025 check", rk_))
 ])
 assert checks_clear == [("12 months", False), ("within 3 years", True), ("within 5 years", True)]
+# the screen's leading models, for the summary text
 leaders = screen_table.filter(pl.col("model").is_in(clears[("all eligible", "prior-year giving")]))["recall_all"]
 assert leaders.max() - leaders.min() < 0.016   # the screen's leaders are within about a point and a half
 show(results.with_columns(pl.col("gain", "gain_low", "gain_high").round(1)),
      pct_cols=["recall_at_1000", "prior_year_ranking", "never_major_recall", "never_major_prior_year"],
      caption="Final results: recall at 1,000 against the prior-year ranking, with the paired gain in percentage points and 95% interval")
 ```
+
+The retention results:
 
 ```{python}
 #| label: results-retention
@@ -3433,6 +3700,8 @@ The body of the notebook writes every other number inline from the computed resu
 
 ### Reproducing This Notebook
 
+The software versions behind this notebook, and the total fitting time recorded in the cache:
+
 ```{python}
 #| label: environment
 
@@ -3445,6 +3714,7 @@ import sklearn
 import statsmodels
 import xgboost
 
+# software versions for reproducing the notebook
 versions = pl.DataFrame([{"component": k, "version": v} for k, v in {
     "Python": platform.python_version(), "polars": pl.__version__, "pandas": pd.__version__, "numpy": np.__version__,
     "scikit-learn": sklearn.__version__, "LightGBM": lightgbm.__version__, "XGBoost": xgboost.__version__,
