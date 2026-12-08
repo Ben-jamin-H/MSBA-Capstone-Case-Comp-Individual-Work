@@ -1,169 +1,115 @@
-# PBS Utah Major Donor Prediction: Finding Tomorrow's Major Donors
+# PBS Utah Major Donor Prediction
 
-**Author:** Benjamin Hogan
-**Course:** IS 6813, MSBA Capstone, University of Utah (Fall 2026)
-**Tools:** Python · Polars · scikit-learn · LightGBM · XGBoost · CatBoost · interpret · plotnine · Quarto
-**Status:** Individual EDA and individual modeling complete. Group synthesis and final deliverables in progress.
+Benjamin Hogan · MSBA Capstone (IS 6813), University of Utah, Fall 2026
 
-> **Work in progress.** This repository documents my individual work on a team capstone project. The EDA and the modeling notebook are finished. The team will compare the individual modeling notebooks and build a group notebook and the final deliverables next. Initial results are due November 11, 2026, and the final project is due December 2, 2026.
+Team: Erin Bednarik, Benjamin Hogan, Samantha Huang, and Kate Klinger · Group repository: [MSBA-Capstone-Case-Group-Work](https://github.com/Ben-jamin-H/MSBA-Capstone-Case-Group-Work)
 
----
+PBS Utah lost its federal funding in 2025 and asked our team which donors its gift officers should call to find new major donors, people who give $1,200 or more a year. I built an exploratory analysis and a modeling notebook on my own, then worked with the team on a shared model and a presentation for PBS Utah. The result we did not expect was that a rule an officer could build in a spreadsheet found next year's major donors as well as our best model. About half of a 1,000-name call list did nearly all of the work. The data also showed PBS Utah losing major-donor giving about as fast as it gains it, so keeping current major donors deserves as much officer time as finding new ones. The course data is a synthetic copy of PBS Utah's records, so what we delivered is a tested procedure PBS Utah can run on its real data.
 
-## Project Overview
+## Viewing the notebooks
 
-Congress eliminated federal funding for public broadcasting in 2025, leaving PBS Utah with an estimated recurring shortfall of about $2 million per year. Major donors, people who give $1,200 or more in a fiscal year, generate a large share of donor revenue, but PBS Utah has no reliable, data-driven way to tell which current non-major donors are most likely to become major donors, or at what giving level.
+GitHub shows `.html` files as code. To read a rendered notebook, open one of these links, or download the file and open it in a browser.
 
-The project builds a ranked prospect list so development staff can spend limited cultivation time on the donors with the strongest evidence of major-giving potential. The model will estimate each eligible donor's probability of reaching $1,200 or more within 12 months (immediate priority) and within 3 to 5 years (long-term nurture), along with the most likely giving tier.
+- Individual EDA: <https://raw.githack.com/Ben-jamin-H/MSBA-Capstone-Case-Comp-Individual-Work/main/eda_donor_prediction.html>
+- Individual modeling: <https://raw.githack.com/Ben-jamin-H/MSBA-Capstone-Case-Comp-Individual-Work/main/modeling_donor_prediction.html>
+- Group modeling: <https://raw.githack.com/Ben-jamin-H/MSBA-Capstone-Case-Group-Work/main/modeling/pbs_utah_group_modeling.html>
 
-- **Problem type:** Binary classification with an extremely rare outcome, plus a tier prediction
-- **Unit of analysis:** Individual donor at the end of a fiscal year
-- **Target:** Individual fiscal-year giving of $1,200 or more (own payments plus soft credits)
-- **Eligible population:** Donors who gave in the fiscal year that just ended, but gave less than $1,200
-- **Validation:** Time-based backtesting by cohort, with spouses kept in the same fold
-- **Evaluation:** Recall, precision, and lift at a fixed list size, compared against simple baselines
+The `.qmd` files are the Quarto sources. Every number in the notebooks' text is computed inline from the data, and checks stop a render if a number written as plain text no longer matches.
 
-This repository holds my individual contributions. The team will combine individual work into a group EDA and a shared model.
+## Business problem and objective
 
----
+Congress ended federal funding for public broadcasting in 2025, and PBS Utah expects a recurring shortfall of about $2 million a year. Each major donor gives far more than a typical donor, but PBS Utah had no data-driven way to tell which of its tens of thousands of smaller donors were most likely to move up. The obvious starting point was a sort on last year's giving.
 
-## The Data
+The objective was to rank current non-major donors by their chance of giving $1,200 or more within the next 12 months, and within 3 to 5 years, so officers could spend limited cultivation time where it pays. At PBS Utah's request we added a second question: which current major donors are most likely to fall below $1,200 next year. Lists were judged by the share of next year's new major donors they held at 1,000 names, tested on years the models had never seen.
 
-The course provides a replicated version of PBS Utah's donor data, so no real donor records are used. It contains nine tables:
+## The group's solution
 
-| Table | Contents | Coverage |
-|---|---|---|
-| Constituents | One row per person, with demographics and classification fields | Snapshot at end of FY2026 |
-| Unite payments | Individual payments in the current donor system | FY2021 to FY2026 |
-| Legacy payments | Gifts from the previous donor system | FY1984 to FY2020 |
-| Soft credits | Gifts paid by donor-advised funds and other organizations, credited to a person | FY2021 to FY2026 |
-| Campaign codes and members | Solicitations sent and whether each drew a response | FY2021 to FY2026 |
-| Passport viewing | Streaming titles watched by genre and year | FY2021 to FY2026 |
-| Cultivation and officer portfolios | Donors selected for officer contact, with a random holdout group | FY2022 to FY2025 |
+Each of us built an individual modeling notebook. Because they used different populations, training windows, and tests, the four sets of results could not be compared. We agreed on 22 shared decisions and rebuilt the work as one group notebook, with the rules for choosing a model written down before any results were run. After the instructor's review we added six more comparisons, each dated in the notebook and unable to change which model had already been chosen.
 
-The data is not tracked in this repository. See [Reproducing the Analysis](#reproducing-the-analysis) for how to download it.
+The solution is a five-step procedure, and the group notebook is one run of it.
 
----
+1. Build the best list an officer could make by hand, and test whether a model beats it.
+2. Rank by expected dollars and check whether that changes the list.
+3. Read the right list length off a curve of return against list size.
+4. Repeat steps 1 and 3 for keeping current major donors.
+5. Put both lists in dollars per name worked, and decide which call comes next.
 
-## EDA Highlights (`eda_donor_prediction.qmd`)
+![Officer rule versus model](assets/rule_vs_model.png)
 
-The EDA notebook works through the data from table structure to modeling recommendations. Every number in its narrative is computed inline from the data, and an appendix check stops the render if any figure quoted as plain text drifts from the data.
+| Question | What the course data showed |
+|---|---|
+| Does a model beat a hand-built rule? | Today's sort found 75.4% of next year's new major donors, the model 82.1%, and an officer rule 81.6%. The rule puts former major donors first, then sorts by last year's giving, with ties broken by years of giving. Model and rule tied, and in the FY2025 influx year the rule held at 81.5% while the model fell to 69.1%. |
+| Does ranking by expected dollars help? | It kept 98% of the same names and found no more donors or dollars. |
+| How long should the list be? | The first 250 names held 85% of the new major donors and 89% of the dollars that 1,000 names held. Names 501 to 1,000 added about two a year. |
+| How fast do major donors leave? | 57% fell below $1,200 the next year, 78% of first-time major donors against 49% of repeat ones. New major donors added $111,440 a year over their prior giving, while donors who were already major gave a net $112,601 less. |
+| Who should stewardship call first? | First-time major donors, to keep the most donors. To keep the most dollars, rank by chance of dropping times giving. A two-number lookup table did as well as the model, and its first 25 names held 52% of a year's lost major giving. |
+| Which call comes next? | In backtest giving, the first 25 at-risk major donors carried $2,237 per name against $288 for the first 250 prospects. The order held even if stewardship kept only a quarter of that giving. |
 
-### Major giving is rarer than the business case assumed
+Our recommendations to PBS Utah were to rerun the notebook on its real records with the officer rule as the bar, set list sizes from the curves each year, and test stewardship with a random holdout group so it can learn how much giving a call actually keeps.
 
-From FY2021 to FY2026, major donors are about **0.32% of donors** and give about **7.7% of donor revenue**, compared with the roughly 1% and 19% in the original problem statement. Lowering the threshold to $1,000 or combining spouses does not close the gap.
+## My contribution
 
-![Major donor share of donors and revenue](assets/major_donor_share.png)
+My individual EDA ([eda_donor_prediction.qmd](eda_donor_prediction.qmd)) took the nine-table release from raw files to modeling recommendations.
 
-### Conversion base rates
-
-| Outcome | Conversion rate (FY2021 on) | Converters per year |
-|---|---|---|
-| Major within 12 months | 0.17% | about 54 of 32,000 eligible donors |
-| Major within 3 years | 0.36% | |
-| Major within 5 years | 0.55% | |
-
-Former major donors who lapsed below $1,200 are only 0.6% of eligible donors but **51% of 12 month converters**, converting at 14.5% a year. Results will be reported separately for never-major donors, since staff likely already know their lapsed major donors.
-
-### Becoming a major donor is a jump, not a small step
-
-Annual giving clusters at the tier amounts. No non-major donor-year exceeds $1,100, and about 90% of major donor-years total exactly $1,200, $2,000, $5,000, or $10,000. Even so, converters come almost entirely from the top of the regular giving range, especially donors giving about $600 a year.
+- I found that major giving was far rarer than the business case assumed, about 0.32% of donors and 7.7% of donor revenue against the roughly 1% and 19% in the problem statement.
+- I showed that a ranking on prior-year giving alone already put 83% to 91% of next-year converters in the top 10% of donors, which made it the bar any model had to beat.
+- I found that former major donors who had lapsed were 0.6% of eligible donors but 51% of next-year converters. That fact later became the first step of the officer rule.
+- I removed copy rows with content-based rules, including 36,044 payments and 216,128 legacy gifts, and excluded six snapshot fields that would have leaked the outcome.
+- I proposed ten revisions to the business problem statement, including replacing the 25% recall target with beating the prior-year baseline.
 
 ![Annual giving distribution](assets/giving_distribution.png)
 
-### A simple baseline is already strong
+My individual modeling notebook ([modeling_donor_prediction.qmd](modeling_donor_prediction.qmd)) screened 21 model families with time-based backtests and paired, couple-clustered bootstrap intervals. I wrote every decision rule before running the comparison it governed. An L1 logistic regression found 82.8% of test-year converters against 75.4% for the prior-year ranking, a gain of 7.4 points with an interval of 2.6 to 12.3. Because simulated officer contact flattered the test years, I also tested the model on FY2018 to FY2021, before the cultivation program, where the gain shrank to 2.7 points (0.3 to 5.3). The notebook also covers 3 and 5 year outcomes, giving tier, a retention model PBS Utah asked for, and an FY2026 working queue.
 
-Ranking eligible donors by prior-year giving alone puts **83% to 91% of 12 month converters in the top 10%** of the list, well above the original 25% recall target. The standard recency, frequency, and value (RFV) score is much weaker (about 39% recall in the top 1,000, versus about 74% for prior-year giving). The model will be judged against the stronger baseline and against officer selection.
+In the group work, the group notebook credits me with the validation code, the practice of setting decision rules before results, the checks prompted by the data release notes, the 3 and 5 year projections, and the tier comparison. My L1 logistic regression was one of the four candidate models. I also implemented the six comparisons added after the instructor's review, which produced the officer-rule, list-length, and next-call results above, and I drafted the presentation storyline and deck.
 
-### Which signals matter
+## Business value
 
-Beyond prior-year giving, the strongest signals are former major status, a soft credit in an earlier year, and the length of a donor's giving history: first-year donors and donors with no gift the year before convert at about a fifth of the rate their giving predicts. Monthly sustainers convert less often. Upgrade gifts, same-year soft credits, solicitation history, and Passport viewing look strong in overall rates but add little once prior-year giving is held constant.
+On this data, PBS Utah would not need to buy or maintain a model to get a better call list. The officer rule takes a few columns in a spreadsheet, and it held up in the influx year when the model did not. The list-length curve suggests about 500 names is enough for close work, which frees officer time for the donors already giving $1,200 or more. That matters because those donors are leaving about as fast as new ones arrive, and the first few dozen at-risk names carry far more giving per name than the best prospects.
 
-![Conversion lift by feature level](assets/conversion_lift.png)
+The numbers come from a synthetic release, so the value that carries over is the procedure. Run on real records, the same notebook will tell PBS Utah whether a model earns its cost, how long each list should be, and which call to make first. My individual notebook also sets expectations. Even a perfect prospect list would bring in about $96,000 a year in conversion-year giving, so finding new major donors cannot close a $2 million gap alone.
 
-### Staff contact changes the outcome
+## Difficulties along the way
 
-The cultivation program randomly held out about a quarter of the donors selected for officer contact, which works as a natural experiment. Contact roughly doubles 12 month conversion (**4.99% versus 2.42%**, a difference of 2.57 percentage points with a 95% interval of 1.34 to 3.80). About 72% of new major donors from FY2023 to FY2026 had been selected the year before. The model will include training-only contact flags so it learns donor potential and not staff action.
+- The data is synthetic, and the cultivation tables were invented. Simulated officer contact inflated conversion in the test years, so we added a test on the years before the program.
+- The outcome is rare, about 0.15% of eligible donors a year, with only 134 converters across the test years. Intervals were wide, and several comparisons ended in ties we had to report as ties.
+- The four individual notebooks answered slightly different questions, so their headline numbers could not be compared. We had to line them up side by side and agree on 22 shared decisions before the group notebook could be built.
+- The release contained traps: copy rows with one link removed, snapshot fields that leaked the outcome, a "Legacy" value with no documented meaning, and a funding-cut influx that nearly doubled first-time donors in FY2026.
+- Our first benchmark was too easy. The instructor's review asked what an officer could do without a model, and the answer changed the headline from "the model wins" to "a rule ties the model." We handled the new comparisons as dated amendments so they could not be used to pick a different winner.
+- Compute was slow. The first full render of my individual notebook took about 14 hours, so I cached model fits to keep later renders near 15 minutes.
 
-### The FY2026 funding cut influx
+## What I learned
 
-First-time donors nearly doubled in FY2026 (4,530 to 8,801), and 26% of donors who also gave the year before increased their giving, compared with about 18% in earlier years. Conversion rose even among held-out donors who were never contacted, so part of the jump reflects donors' own response to the funding cut. The ranking of who converts did not change.
+- A model should be compared with the strongest simple alternative, and the obvious baseline is rarely that. Building the best hand-made rule first would have saved us a round of revisions.
+- Writing decision rules before seeing results kept the analysis honest when results were close. It also made a tie easy to explain to a non-technical audience.
+- Results land better as decisions. "List 1,000 donors" and "82% recall" meant less to PBS Utah than "the first 250 names do most of the work" and "this call is worth more per name than that one."
+- Time-based validation matters for donor data. One unusual year was enough to separate a rule that generalizes from a model that had only seen calm years.
+- I used Claude Code to draft code and prose, and I learned how to check its work. The evaluation code had to reproduce the group EDA's published benchmarks to the decimal before any model was compared, and assertions stop a render when a sentence no longer matches its numbers. Reading the output closely caught a bug that had attached the wrong reasons to donors on the working queue. Each notebook has an appendix on AI use.
 
----
+## Interview talking points
 
-## Modeling Highlights (`modeling_donor_prediction.qmd`)
+- Why we recommended a spreadsheet rule over our own model, and how we decided a 0.5-point gap was a tie.
+- How a block of about 1,450 donors who all gave exactly $250 explained why today's sort underperformed, and why ordering them by years of giving fixed it.
+- How I prevented leakage: features built only from data dated before June 30, snapshot fields excluded, and officer-contact flags used in training but switched off for scoring.
+- How we turned two separate lists, prospects and at-risk donors, into one order of work by putting both in dollars per name.
+- How we presented results from synthetic data honestly, as a procedure the client can rerun.
 
-The modeling notebook uses the team's agreed definitions from the group EDA (the shared `build_panel.py`), tests every option with time-based backtests on the FY2022 to FY2024 cohorts, and compares models with paired, couple-clustered bootstrap intervals. Decision rules were set before each comparison was run, and the FY2025 cohort was held back until the model was chosen.
-
-> **About these results.** The course data is a synthetic release modeled on PBS Utah's systems, so these results validate methods, not findings about PBS Utah's donors. The cultivation tables were invented as a proof of concept, and simulated contact shapes the FY2022 to FY2024 outcomes, so the notebook also tests the model on FY2018 to FY2021, before the program. The recommendations are framed as tests PBS Utah could run on its own records.
-
-### Results
-
-| Outcome | Model | Recall at 1,000 | Prior-year giving ranking | Paired gain (95% interval) |
-|---|---|---|---|---|
-| Major within 12 months, FY2022 to FY2024 | L1 logistic regression | **82.8%** | 75.4% | +7.4 points (2.6 to 12.3) |
-| Same, FY2025 check (held out) | L1 logistic regression | 75.3% | 69.2% | +6.1 points (-1.3 to 13.7) |
-| Same, before the cultivation program, FY2018 to FY2021 | L1 logistic regression | 85.3% | 82.5% | +2.7 points (0.3 to 5.3) |
-| Major within 3 years, FY2021 to FY2022 | L1 logistic regression | 66.4% | 58.8% | +7.6 points (3.3 to 12.3) |
-| Major within 5 years, FY2016 to FY2020 | Explainable boosting machine | 64.0% | 58.4% | +5.5 points (3.2 to 7.9) |
-
-- **21 model families were screened**, from logistic regression to gradient boosting, neural networks, and kernel methods. Penalized logistic regression won: with a few hundred converters to learn from, flexible tree models overfit until heavily regularized.
-- **Giving history is the signal.** The group EDA's 18 giving-history inputs did as well as any larger set. Solicitation history and Passport viewing added nothing once giving was known.
-- **Older training data, recency weighting, and the choice of tuning measure** did not measurably change results.
-- **The test years flattered the model.** Simulated officer contact concentrated conversion among selected donors in FY2022 to FY2024. Before the program the gain over the prior-year ranking is smaller (+2.7 points) but still clears the bar, which is the better estimate of what giving history adds.
-- **Never-major donors are the hard part.** Only the 5 year model clears the never-major bar (+2.2 points, 0.2 to 4.2).
-- **Major donor retention.** At PBS Utah's request, a second model ranks current major donors by risk of falling below $1,200 (ROC AUC 0.64 against 0.59 for ranking the lowest givers first). In this data, major donors who drop give up about as much each year (about $139,000) as new major donors give in their conversion year (about $136,000).
-- **The giving tier is not predictable** from giving history and is reported as an expected mix.
-- **Business value.** The model's list holds about 3 more next-year major donors a year than a ranking by prior-year giving. Even a perfect list of every converter would bring in about $96,000 a year in conversion-year giving, so the list improves how officers spend their time but cannot close a $2 million gap on its own.
-
-The notebook ends with a FY2026 working queue (1,000 immediate-priority donors and 2,000 long-term nurture donors, each with probabilities and the main reasons they are on the list), an FY2026 risk list of current major donors with dollars at risk, and recommended tests for PBS Utah: test the retention ranking first, backtest the conversion model on its own records, log cultivation and stewardship contacts with a holdout, and save capacity ratings every year so they can be used for modeling later.
-
----
-
-## Data Quality Findings
-
-- **Copy rows, removed with content-based rules.** 36,044 payments ($447,530), 113 soft credits, and 216,128 unlinked legacy gifts ($6.3M) are copies of other rows with one link removed or the amount set to $0. The data dictionary documents them, and their IDs carry copy labels, but the cleaning rules use only the content of each row (a broken link or $0 amount plus an otherwise identical valid row). The labels are used only to confirm the rules, and the two agree exactly.
-
-The EDA also lists 12 open concerns with the data release for the course instructor. The most important:
-
-- **Leaky snapshot fields.** Major donor class, annual giving group, the sustainer flag, and three University of Utah dollar fields can all be rebuilt from FY2026 PBS giving, so they would leak the outcome and are excluded.
-- **No outside capacity data.** The University of Utah engagement and capacity score tables named in the business problem are not in the release.
-- **Undocumented values.** A "Legacy" value appears as the tender type on 43% of payments and as the communication method on 52% of solicitations, with no documented meaning.
-
----
-
-## Proposed Revisions to the Business Problem Statement
-
-The team planned to revise the business problem statement after the EDA. The notebook's final section proposes ten changes, including:
-
-1. Restate the 1% and 19% major donor figures, which the data does not reproduce.
-2. Replace the 25% recall target with beating the prior-year giving baseline, overall and for never-major donors.
-3. Measure the list at about 1,000 donors, the cultivation program's annual capacity, instead of the top 10% (about 3,200 donors).
-4. Predict three tiers ($1,200, $2,000, $5,000 and up) instead of five, since only 13 of 269 recent converters reached $5,000 or more.
-5. Remove University of Utah scores from the inputs, and test the 5 year outcome with giving history only.
-
----
-
-## Repository Structure
+## Repository contents
 
 ```
 MSBA-Capstone-Case-Comp-Individual-Work/
-├── README.md                        # This file
-├── eda_donor_prediction.qmd         # Exploratory data analysis (Quarto source)
-├── eda_donor_prediction.html        # Rendered EDA report (self-contained)
-├── modeling_donor_prediction.qmd    # Modeling notebook (Quarto source)
-├── modeling_donor_prediction.html   # Rendered modeling report (self-contained)
-├── build_panel.py                   # Shared data build from the team's group EDA
-├── requirements.txt                 # Python environment for the modeling notebook
-├── assets/                          # Figures used in this README
-├── tables/                          # Data release (not tracked in git)
-├── data_cache/                      # Parquet cache built on first render (not tracked)
-├── model_cache/                     # Saved model fits (not tracked)
-└── outputs/                         # FY2026 working queue (not tracked)
+├── README.md
+├── eda_donor_prediction.qmd / .html        # individual EDA (source and rendered report)
+├── modeling_donor_prediction.qmd / .html   # individual modeling (source and rendered report)
+├── build_panel.py                          # shared data build from the group EDA
+├── requirements.txt                        # Python environment for the modeling notebook
+└── assets/                                 # figures used in this README
 ```
 
----
+The data release, the Parquet cache, saved model fits, and output lists are not tracked.
 
-## Reproducing the Analysis
+<details>
+<summary>Reproducing the analysis</summary>
 
 1. Download the data release, which uses Git LFS for its larger tables:
 
@@ -174,36 +120,9 @@ MSBA-Capstone-Case-Comp-Individual-Work/
    ```
 
 2. Copy the `tables/` folder into the root of this repository.
-3. **EDA:** install `pip install polars pyarrow pandas plotnine jupyter` and render with `quarto render eda_donor_prediction.qmd`. The first render converts the CSV files to Parquet in `data_cache/` and takes about a minute.
-4. **Modeling:** create a Python 3.13 environment, install `pip install -r requirements.txt`, and render with Quarto pointed at that environment (for example `QUARTO_PYTHON=.venv/Scripts/python.exe quarto render modeling_donor_prediction.qmd`). The first render fits every model and takes about 14 hours of computing time; the fits are saved to `model_cache/`, and later renders take about 15 minutes.
+3. EDA: `pip install polars pyarrow pandas plotnine jupyter`, then `quarto render eda_donor_prediction.qmd`. The first render builds a Parquet cache in about a minute.
+4. Modeling: create a Python 3.13 environment, `pip install -r requirements.txt`, and render with Quarto pointed at it, for example `QUARTO_PYTHON=.venv/Scripts/python.exe quarto render modeling_donor_prediction.qmd`. The first render fits every model in about 14 hours and saves the fits to `model_cache/`. Later renders take about 15 minutes.
 
-To view the finished reports without running anything, download the `.html` files and open them in a browser.
+</details>
 
----
-
-## Roadmap
-
-- [x] Exploratory data analysis
-- [x] Data quality review and concerns list for the instructor
-- [x] Proposed revisions to the business problem statement
-- [ ] Group EDA synthesis with the team
-- [x] Feature pipeline built at each prediction date with leakage checks
-- [x] Baselines: prior-year giving, RFV, and officer selection
-- [x] Candidate models with time-based backtesting
-- [x] Tier prediction
-- [x] Working-queue prototype (FY2026)
-- [x] Model documentation and individual results
-- [ ] Group modeling notebook with the team
-- [ ] Working-queue dashboard and backtest view
-
----
-
-## Tech Stack
-
-| Tool | Purpose |
-|---|---|
-| **Python** | Core language |
-| **Polars** | Data wrangling, panel construction, and feature building |
-| **scikit-learn, LightGBM, XGBoost, CatBoost, interpret** | Model screening, tuning, and validation |
-| **plotnine** | Visualization |
-| **Quarto** | Reproducible reporting (.qmd to rendered HTML) |
+Tools: Python, Polars, scikit-learn, LightGBM, XGBoost, CatBoost, interpret, plotnine, and Quarto.
